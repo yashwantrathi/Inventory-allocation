@@ -51,8 +51,10 @@ class CheckoutRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_source(self) -> "CheckoutRequest":
-        if self.reservation_id is None and not self.items:
-            raise ValueError("Either reservation_id or non-empty items is required")
+        has_res = self.reservation_id is not None
+        has_items = self.items is not None and len(self.items) > 0
+        if has_res == has_items:
+            raise ValueError("Specify exactly one of reservation_id or non-empty items (not both)")
         return self
 
 

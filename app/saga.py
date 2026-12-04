@@ -253,6 +253,7 @@ async def execute_checkout(
     idem_key: str,
     method: str,
     path: str,
+    chaos_pause_before_payment_ms: int = 0,
     chaos_pause_after_payment_ms: int = 0,
 ) -> tuple[int, dict[str, Any]]:
     """
@@ -456,6 +457,9 @@ async def execute_checkout(
 
     assert reservation_id is not None
 
+    if chaos_pause_before_payment_ms > 0 and os.getenv("CHAOS_HOOKS_ENABLED", "false").lower() == "true":
+        await asyncio.sleep(min(chaos_pause_before_payment_ms, 10000) / 1000.0)
+
     # --- STEP 2: Charge External Payment Service (NO DB locks held!) ---
     pay_res = await charge_payment(payment_key, str(order_id), req.amount_cents, req.card_token)
 
@@ -540,9 +544,16 @@ async def finish_idempotency_if_pending(conn: asyncpg.Connection, order: asyncpg
         return
     body = await build_order_payload(conn, order["id"])
     st = body["status"]
-    code = 201 if st == "CONFIRMED" else (402 if st in ("PAYMENT_DECLINED", "FAILED") else 202)
-    if st in ("PAYMENT_DECLINED", "FAILED"):
+    if st == "CONFIRMED":
+        code = 201
+    elif st == "PAYMENT_DECLINED":
+        code = 402
         body["error"] = st
+    elif st == "FAILED":
+        code = 503
+        body["error"] = st
+    else:
+        code = 202
     await complete_idempotency(
         conn,
         order["idempotency_key"],

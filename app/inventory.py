@@ -286,6 +286,7 @@ async def finalize_allocation_and_confirm(
     rebalanced = False
     final_explanation: dict[str, Any] | None = None
     alloc_rows: list[tuple[UUID, str, str, int, int, float]] = []
+    candidates: list[NodeCandidate] | None = None
 
     if current_shipments > 1:
         candidates = await fetch_candidate_nodes(conn, list(demand.keys()), customer_lat, customer_lon)
@@ -402,6 +403,20 @@ async def finalize_allocation_and_confirm(
                         if need == 0:
                             break
 
+                await conn.execute(
+                    "DELETE FROM reservation_lines WHERE reservation_id = $1",
+                    reservation_id,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO reservation_lines (reservation_id, sku_id, node_id, shard_id, qty)
+                    VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    [
+                        (reservation_id, sku, nid, sid, qty)
+                        for _, sku, nid, sid, qty, _ in alloc_rows
+                    ],
+                )
                 await sp.commit()
                 rebalanced = True
                 final_explanation = better_plan.explanation
@@ -410,28 +425,11 @@ async def finalize_allocation_and_confirm(
                 alloc_rows.clear()
 
     if not rebalanced:
-        # Standard guaranteed path: convert exact reserved shards -> sold in canonical order.
-        for l in lines:
-            qty = int(l["qty"])
-            dist = round(current_nodes[l["node_id"]], 4)
-            await conn.execute(
-                """
-                UPDATE inventory_shards
-                SET reserved = reserved - $4,
-                    sold     = sold + $4
-                WHERE sku_id = $1 AND node_id = $2 AND shard_id = $3
-                """,
-                l["sku_id"],
-                l["node_id"],
-                int(l["shard_id"]),
-                qty,
+        # Build explanation BEFORE acquiring shard row locks to minimize lock duration.
+        if candidates is None:
+            candidates = await fetch_candidate_nodes(
+                conn, list(demand.keys()), customer_lat, customer_lon
             )
-            alloc_rows.append(
-                (order_id, l["sku_id"], l["node_id"], int(l["shard_id"]), qty, dist)
-            )
-
-        # Build explanation reflecting the fulfilled nodes against current topology
-        candidates = await fetch_candidate_nodes(conn, list(demand.keys()), customer_lat, customer_lon)
         chosen_cands = []
         cand_map = {c.node_id: c for c in candidates}
         for nid, dist in sorted(current_nodes.items(), key=lambda x: (x[1], x[0])):
@@ -453,18 +451,16 @@ async def finalize_allocation_and_confirm(
         from app.optimizer import _build_explanation, solve_greedy_nearest_line
 
         augmented_for_explain = [
-            (
-                NodeCandidate(
-                    node_id=c.node_id,
-                    node_type=c.node_type,
-                    distance_km=c.distance_km,
-                    available_by_sku={
-                        sku: c.available_by_sku.get(sku, 0) + held_by_sku_node.get((sku, c.node_id), 0)
-                        for sku in demand
-                    },
-                    on_hand_by_sku=c.on_hand_by_sku,
-                    safety_stock_by_sku=c.safety_stock_by_sku,
-                )
+            NodeCandidate(
+                node_id=c.node_id,
+                node_type=c.node_type,
+                distance_km=c.distance_km,
+                available_by_sku={
+                    sku: c.available_by_sku.get(sku, 0) + held_by_sku_node.get((sku, c.node_id), 0)
+                    for sku in demand
+                },
+                on_hand_by_sku=c.on_hand_by_sku,
+                safety_stock_by_sku=c.safety_stock_by_sku,
             )
             for c in candidates
         ]
@@ -478,6 +474,26 @@ async def finalize_allocation_and_confirm(
             1,
             0.0,
         )
+
+        # Standard guaranteed path: convert exact reserved shards -> sold in canonical order.
+        for l in lines:
+            qty = int(l["qty"])
+            dist = round(current_nodes[l["node_id"]], 4)
+            await conn.execute(
+                """
+                UPDATE inventory_shards
+                SET reserved = reserved - $4,
+                    sold     = sold + $4
+                WHERE sku_id = $1 AND node_id = $2 AND shard_id = $3
+                """,
+                l["sku_id"],
+                l["node_id"],
+                int(l["shard_id"]),
+                qty,
+            )
+            alloc_rows.append(
+                (order_id, l["sku_id"], l["node_id"], int(l["shard_id"]), qty, dist)
+            )
 
     await conn.executemany(
         """

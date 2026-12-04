@@ -223,19 +223,15 @@ def _prune_dominated_candidates(
                 avail_b = node_b.available_by_sku.get(sku, 0)
                 if avail_b > 0:
                     avail_a = node_a.available_by_sku.get(sku, 0)
-                    if avail_a < demand[sku] and avail_a < avail_b:
+                    # node_a can only replace node_b everywhere (even when node_a is
+                    # already selected) if node_a alone satisfies full order demand for
+                    # every SKU stocked at node_b.
+                    if avail_a < demand[sku]:
                         covers_all_of_b = False
                         break
             if covers_all_of_b:
-                # Even if B is partially useful, A covers >= min(demand, avail_b) at <= distance.
-                # Double check A covers at least as much as B on every SKU:
-                if all(
-                    min(demand[s], node_a.available_by_sku.get(s, 0))
-                    >= min(demand[s], node_b.available_by_sku.get(s, 0))
-                    for s in skus
-                ):
-                    dominated = True
-                    break
+                dominated = True
+                break
         if not dominated:
             kept.append(node_b)
     return kept
@@ -333,7 +329,6 @@ def solve_optimal_allocation(
 
     # 4. Bounded Branch-and-Bound Set Cover
     skus = list(clean_demand.keys())
-    sku_idx = {s: idx for idx, s in enumerate(skus)}
     m = len(skus)
     initial_rem = tuple(clean_demand[s] for s in skus)
 
@@ -343,12 +338,6 @@ def solve_optimal_allocation(
         for c in pruned
     ]
     n_cands = len(pruned)
-
-    # Precompute suffix max availability per SKU for pruning infeasibility fast
-    suffix_sum: list[list[int]] = [[0] * m for _ in range(n_cands + 1)]
-    for i in range(n_cands - 1, -1, -1):
-        for k in range(m):
-            suffix_sum[i][k] = suffix_sum[i + 1][k] + cand_vecs[i][k]
 
     nodes_explored = 0
     budget_exhausted = False

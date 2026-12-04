@@ -31,6 +31,11 @@ class ChargeRequest(BaseModel):
 # In-memory idempotent payment ledger keyed by payment_key
 _ledger: dict[str, dict[str, Any]] = {}
 _lock = asyncio.Lock()
+_faults: dict[str, Any] = {"force_query_status": None}
+
+
+class FaultConfig(BaseModel):
+    force_query_status: int | None = None
 
 
 @app.get("/health")
@@ -38,10 +43,18 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/faults")
+async def set_faults(cfg: FaultConfig) -> dict[str, Any]:
+    async with _lock:
+        _faults["force_query_status"] = cfg.force_query_status
+    return {"status": "updated", "force_query_status": cfg.force_query_status}
+
+
 @app.post("/reset")
 async def reset() -> dict[str, str]:
     async with _lock:
         _ledger.clear()
+        _faults["force_query_status"] = None
     return {"status": "reset"}
 
 
@@ -89,6 +102,20 @@ async def create_charge(req: ChargeRequest) -> JSONResponse:
                     status_code=402,
                     content={"status": "DECLINED", "reason": existing["reason"], "payment_key": req.payment_key},
                 )
+            if eff == "NOT_CHARGED":
+                return JSONResponse(
+                    status_code=402,
+                    content={
+                        "status": "DECLINED",
+                        "reason": existing["reason"] or "NOT_CHARGED",
+                        "payment_key": req.payment_key,
+                    },
+                )
+            # eff == "PENDING": never overwrite or generate a second charge attempt
+            return JSONResponse(
+                status_code=504,
+                content={"status": "UNKNOWN", "payment_key": req.payment_key},
+            )
 
         token = req.card_token
         delay = 0.003
@@ -186,6 +213,11 @@ async def create_charge(req: ChargeRequest) -> JSONResponse:
 async def get_charge(payment_key: str) -> JSONResponse:
     now = time.monotonic()
     async with _lock:
+        if _faults["force_query_status"] is not None:
+            return JSONResponse(
+                status_code=int(_faults["force_query_status"]),
+                content={"status": "FAULT_INJECTED", "payment_key": payment_key},
+            )
         rec = _ledger.get(payment_key)
         if rec is None:
             raise HTTPException(status_code=404, detail={"status": "NOT_FOUND"})

@@ -22,7 +22,7 @@ class PaymentChargeResult:
 
 @dataclass(frozen=True)
 class PaymentQueryResult:
-    state: Literal["CHARGED", "DECLINED", "NOT_CHARGED", "PENDING", "UNREACHABLE"]
+    state: Literal["CHARGED", "DECLINED", "NOT_CHARGED", "NOT_FOUND", "PENDING", "UNREACHABLE"]
     tx_id: Optional[str] = None
     error: Optional[str] = None
 
@@ -100,7 +100,7 @@ async def query_payment_status(payment_key: str) -> PaymentQueryResult:
     try:
         async with session.get(f"/charges/{payment_key}") as resp:
             if resp.status == 404:
-                return PaymentQueryResult(state="NOT_CHARGED", error="charge_never_reached_provider")
+                return PaymentQueryResult(state="NOT_FOUND", error="charge_never_reached_provider")
 
             if resp.status == 200:
                 data = await resp.json()

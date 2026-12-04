@@ -132,6 +132,19 @@ async def reconcile_unknown_payments_once(pool: asyncpg.Pool) -> int:
                     await finish_idempotency_if_pending(conn, order)
                     processed += 1
 
+                elif res.state == "NOT_FOUND":
+                    # Gateway confirmed no charge record exists; compensate as FAILED (not card decline).
+                    await _compensate_order(
+                        conn,
+                        order_id,
+                        order["reservation_id"],
+                        "FAILED",
+                        res.error or "charge_not_found_at_provider",
+                    )
+                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                    await finish_idempotency_if_pending(conn, order)
+                    processed += 1
+
                 else:
                     attempts = int(order["reconcile_attempts"]) + 1
                     if attempts >= settings.max_reconcile_attempts:
@@ -267,7 +280,20 @@ async def recover_crashed_sagas_once(pool: asyncpg.Pool) -> int:
                         await finish_idempotency_if_pending(conn, order)
                         recovered += 1
 
+                    elif res.state == "NOT_FOUND":
+                        await _compensate_order(
+                            conn,
+                            order_id,
+                            order["reservation_id"],
+                            "FAILED",
+                            res.error or "recovered_charge_not_attempted",
+                        )
+                        order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                        await finish_idempotency_if_pending(conn, order)
+                        recovered += 1
+
                     else:
+                        # PENDING or UNREACHABLE: never treat lack of response as decline; retain hold and reconcile.
                         await conn.execute(
                             """
                             UPDATE orders
