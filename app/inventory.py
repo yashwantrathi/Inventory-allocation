@@ -43,14 +43,16 @@ async def fetch_candidate_nodes(
             s.sku_id,
             SUM(s.available)::INT AS available,
             inod.on_hand_initial,
-            inod.safety_stock
+            inod.safety_stock,
+            inod.shard_count
         FROM inventory_shards s
         JOIN inventory_nodes inod
           ON inod.sku_id = s.sku_id AND inod.node_id = s.node_id
         JOIN nodes n
           ON n.node_id = s.node_id
         WHERE s.sku_id = ANY($1::TEXT[])
-        GROUP BY n.node_id, n.node_type, n.lat, n.lon, s.sku_id, inod.on_hand_initial, inod.safety_stock
+        GROUP BY n.node_id, n.node_type, n.lat, n.lon, s.sku_id,
+                 inod.on_hand_initial, inod.safety_stock, inod.shard_count
         ORDER BY n.node_id, s.sku_id
         """,
         sku_ids,
@@ -68,12 +70,14 @@ async def fetch_candidate_nodes(
                 "avail": {},
                 "on_hand": {},
                 "safety": {},
+                "shards": {},
             }
             by_node[nid] = entry
         sku = r["sku_id"]
         entry["avail"][sku] = int(r["available"])
         entry["on_hand"][sku] = int(r["on_hand_initial"])
         entry["safety"][sku] = int(r["safety_stock"])
+        entry["shards"][sku] = int(r["shard_count"])
 
     return [
         NodeCandidate(
@@ -83,6 +87,7 @@ async def fetch_candidate_nodes(
             available_by_sku=e["avail"],
             on_hand_by_sku=e["on_hand"],
             safety_stock_by_sku=e["safety"],
+            shard_count_by_sku=e["shards"],
         )
         for e in by_node.values()
     ]
@@ -92,6 +97,7 @@ async def reserve_sharded_plan(
     conn: asyncpg.Connection,
     reservation_id: UUID,
     plan: AllocationPlan,
+    shard_counts: dict[tuple[str, str], int] | None = None,
 ) -> list[tuple[str, str, int, int, float]]:
     """
     Atomically move available -> reserved across sharded counters in canonical order.
@@ -100,20 +106,20 @@ async def reserve_sharded_plan(
     # Sort strictly by (sku_id, node_id) so multi-SKU updates never deadlock.
     ordered = sorted(plan.assignments, key=lambda a: (a.sku_id, a.node_id))
 
-    # Fetch shard counts for involved (sku_id, node_id) pairs in one query.
-    pairs_sku = [a.sku_id for a in ordered]
-    pairs_node = [a.node_id for a in ordered]
-    sc_rows = await conn.fetch(
-        """
-        SELECT inod.sku_id, inod.node_id, inod.shard_count
-        FROM inventory_nodes inod
-        JOIN UNNEST($1::TEXT[], $2::TEXT[]) AS t(sku_id, node_id)
-          ON inod.sku_id = t.sku_id AND inod.node_id = t.node_id
-        """,
-        pairs_sku,
-        pairs_node,
-    )
-    shard_counts = {(r["sku_id"], r["node_id"]): int(r["shard_count"]) for r in sc_rows}
+    if shard_counts is None:
+        pairs_sku = [a.sku_id for a in ordered]
+        pairs_node = [a.node_id for a in ordered]
+        sc_rows = await conn.fetch(
+            """
+            SELECT inod.sku_id, inod.node_id, inod.shard_count
+            FROM inventory_nodes inod
+            JOIN UNNEST($1::TEXT[], $2::TEXT[]) AS t(sku_id, node_id)
+              ON inod.sku_id = t.sku_id AND inod.node_id = t.node_id
+            """,
+            pairs_sku,
+            pairs_node,
+        )
+        shard_counts = {(r["sku_id"], r["node_id"]): int(r["shard_count"]) for r in sc_rows}
 
     reserved_shards: list[tuple[str, str, int, int, float]] = []
 
@@ -311,12 +317,41 @@ async def finalize_allocation_and_confirm(
             better_plan.shipments_count,
             better_plan.total_distance_km,
         ) < (current_shipments, current_dist):
-            # Attempt atomic swap inside SAVEPOINT; fall back cleanly on race.
+            # Attempt atomic swap inside SAVEPOINT; lock ALL involved (sku_id, node_id)
+            # shards in canonical (sku_id, node_id, shard_id) order to prevent deadlocks.
             sp = conn.transaction()
             await sp.start()
             try:
-                # 1. Release old held lines in canonical order
+                old_pairs = {(l["sku_id"], l["node_id"]) for l in lines}
+                new_pairs = {(a.sku_id, a.node_id) for a in better_plan.assignments}
+                all_pairs = sorted(old_pairs | new_pairs)
+
+                locked_shards_by_pair: dict[tuple[str, str], list[dict[str, int]]] = {}
+                for p_sku, p_nid in all_pairs:
+                    s_rows = await conn.fetch(
+                        """
+                        SELECT shard_id, available, reserved
+                        FROM inventory_shards
+                        WHERE sku_id = $1 AND node_id = $2
+                        ORDER BY shard_id ASC
+                        FOR UPDATE
+                        """,
+                        p_sku,
+                        p_nid,
+                    )
+                    locked_shards_by_pair[(p_sku, p_nid)] = [
+                        {
+                            "shard_id": int(sr["shard_id"]),
+                            "available": int(sr["available"]),
+                            "reserved": int(sr["reserved"]),
+                        }
+                        for sr in s_rows
+                    ]
+
+                # 1. Release old held lines in canonical order (all locks already held)
                 for l in lines:
+                    sid = int(l["shard_id"])
+                    qty = int(l["qty"])
                     await conn.execute(
                         """
                         UPDATE inventory_shards
@@ -326,31 +361,27 @@ async def finalize_allocation_and_confirm(
                         """,
                         l["sku_id"],
                         l["node_id"],
-                        int(l["shard_id"]),
-                        int(l["qty"]),
+                        sid,
+                        qty,
                     )
+                    for entry in locked_shards_by_pair[(l["sku_id"], l["node_id"])]:
+                        if entry["shard_id"] == sid:
+                            entry["reserved"] -= qty
+                            entry["available"] += qty
+                            break
+
                 # 2. Consume new plan directly available -> sold in canonical order
                 for a in sorted(better_plan.assignments, key=lambda x: (x.sku_id, x.node_id)):
-                    shards = await conn.fetch(
-                        """
-                        SELECT shard_id, available
-                        FROM inventory_shards
-                        WHERE sku_id = $1 AND node_id = $2
-                        ORDER BY shard_id ASC
-                        FOR UPDATE
-                        """,
-                        a.sku_id,
-                        a.node_id,
-                    )
-                    if sum(int(s["available"]) for s in shards) < a.qty:
+                    shards = locked_shards_by_pair[(a.sku_id, a.node_id)]
+                    if sum(s["available"] for s in shards) < a.qty:
                         raise InsufficientNodeStockError("Concurrent race during consolidation")
                     need = a.qty
                     for s in shards:
-                        avail = int(s["available"])
+                        avail = s["available"]
                         if avail <= 0:
                             continue
                         take = min(need, avail)
-                        sid = int(s["shard_id"])
+                        sid = s["shard_id"]
                         await conn.execute(
                             """
                             UPDATE inventory_shards
@@ -363,6 +394,7 @@ async def finalize_allocation_and_confirm(
                             sid,
                             take,
                         )
+                        s["available"] -= take
                         alloc_rows.append(
                             (order_id, a.sku_id, a.node_id, sid, take, a.distance_km)
                         )

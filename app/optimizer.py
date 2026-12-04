@@ -36,6 +36,7 @@ class NodeCandidate:
     available_by_sku: dict[str, int]
     on_hand_by_sku: dict[str, int] = field(default_factory=dict)
     safety_stock_by_sku: dict[str, int] = field(default_factory=dict)
+    shard_count_by_sku: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

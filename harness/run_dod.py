@@ -11,8 +11,8 @@ import sys
 import time
 from uuid import uuid4
 
+import aiohttp
 import asyncpg
-import httpx
 
 from harness.generator import generate_flash_sale_dataset, seed_via_api
 from harness.invariant_checker import DEFAULT_DB_URL, DEFAULT_PAYMENT_URL, check_invariants
@@ -30,7 +30,7 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
 
 
 async def run_dod(
-    base_url: str = "http://localhost:8000",
+    base_url: str = "http://127.0.0.1:8000",
     total_checkouts: int = 5000,
     concurrency: int = 120,
     replay_sample: int = 500,
@@ -45,7 +45,6 @@ async def run_dod(
     hot_skus = skus[:5]
     center_lat, center_lon = 12.9716, 77.5946
 
-    # Build 5,000 checkout requests (skewed slightly toward hot SKUs like a real flash sale)
     requests_spec: list[tuple[str, dict]] = []
     for i in range(total_checkouts):
         n_lines = rng.choices([1, 2, 3], weights=[0.6, 0.25, 0.15])[0]
@@ -67,7 +66,8 @@ async def run_dod(
         requests_spec.append((f"dod-{i}-{uuid4().hex[:8]}", payload))
 
     sem = asyncio.Semaphore(concurrency)
-    limits = httpx.Limits(max_connections=concurrency + 40, max_keepalive_connections=concurrency)
+    connector = aiohttp.TCPConnector(limit=concurrency + 40, limit_per_host=concurrency + 40)
+    timeout = aiohttp.ClientTimeout(total=35.0)
     latencies_ms: list[float] = []
     status_counts: dict[str, int] = {}
     recorded_outcomes: list[tuple[str, dict, int, dict]] = []
@@ -75,22 +75,23 @@ async def run_dod(
 
     api1_cid = _run(["docker", "compose", "ps", "-q", "api-1"]) if kill_replica_mid_run else ""
 
-    async with httpx.AsyncClient(timeout=30.0, limits=limits) as client:
+    async with aiohttp.ClientSession(base_url=base_url, connector=connector, timeout=timeout) as session:
         async def fire_one(key: str, payload: dict) -> None:
             nonlocal transport_errors
             async with sem:
                 t_start = time.perf_counter()
                 try:
-                    resp = await client.post(
-                        f"{base_url}/checkout",
+                    async with session.post(
+                        "/checkout",
                         headers={"Idempotency-Key": key},
                         json=payload,
-                    )
-                    latencies_ms.append((time.perf_counter() - t_start) * 1000.0)
-                    sc = str(resp.status_code)
-                    status_counts[sc] = status_counts.get(sc, 0) + 1
-                    if resp.status_code in (201, 202, 402, 409):
-                        recorded_outcomes.append((key, payload, resp.status_code, resp.json()))
+                    ) as resp:
+                        body_bytes = await resp.read()
+                        latencies_ms.append((time.perf_counter() - t_start) * 1000.0)
+                        sc = str(resp.status)
+                        status_counts[sc] = status_counts.get(sc, 0) + 1
+                        if resp.status in (201, 202, 402, 409):
+                            recorded_outcomes.append((key, payload, resp.status, json.loads(body_bytes)))
                 except Exception:
                     transport_errors += 1
 
@@ -129,17 +130,18 @@ async def run_dod(
         sample = rng.sample(recorded_outcomes, k=min(replay_sample, len(recorded_outcomes)))
         replay_mismatches = 0
         for key, payload, expected_code, expected_body in sample:
-            r = await client.post(
-                f"{base_url}/checkout",
+            async with session.post(
+                "/checkout",
                 headers={"Idempotency-Key": key},
                 json=payload,
-            )
-            if r.status_code != expected_code or r.json() != expected_body:
-                replay_mismatches += 1
-                print(
-                    f"Replay mismatch for {key}: expected=({expected_code}, {expected_body}) "
-                    f"got=({r.status_code}, {r.json()})"
-                )
+            ) as r:
+                got_body = await r.json()
+                if r.status != expected_code or got_body != expected_body:
+                    replay_mismatches += 1
+                    print(
+                        f"Replay mismatch for {key}: expected=({expected_code}, {expected_body}) "
+                        f"got=({r.status}, {got_body})"
+                    )
 
     conn = await asyncpg.connect(DEFAULT_DB_URL)
     try:
@@ -153,7 +155,6 @@ async def run_dod(
         require_zero_reserved=True,
     )
 
-    # Restore api-1 cleanly
     if kill_replica_mid_run and api1_cid:
         _run(["docker", "compose", "start", "api-1"])
 
@@ -184,7 +185,7 @@ async def run_dod(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run P1 Definition-of-Done load + chaos harness")
-    parser.add_argument("--base-url", default="http://localhost:8000")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--count", type=int, default=5000)
     parser.add_argument("--concurrency", type=int, default=120)
     parser.add_argument("--replays", type=int, default=500)

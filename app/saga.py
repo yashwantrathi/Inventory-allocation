@@ -112,6 +112,11 @@ async def create_reservation(
                         return 409, err_body
 
                     expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+                    shard_counts = {
+                        (sku, c.node_id): sc
+                        for c in candidates
+                        for sku, sc in c.shard_count_by_sku.items()
+                    }
                     await conn.execute(
                         """
                         INSERT INTO reservations (id, status, customer_lat, customer_lon, expires_at)
@@ -122,7 +127,7 @@ async def create_reservation(
                         req.customer_lon,
                         expires_at,
                     )
-                    await reserve_sharded_plan(conn, reservation_id, plan)
+                    await reserve_sharded_plan(conn, reservation_id, plan, shard_counts=shard_counts)
 
                     # Aggregate lines by (sku_id, node_id) for clean response
                     grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -146,7 +151,7 @@ async def create_reservation(
                     }
                     await complete_idempotency(conn, idem_key, method, path, 201, body)
                     return 201, body
-        except InsufficientNodeStockError:
+        except (InsufficientNodeStockError, asyncpg.exceptions.DeadlockDetectedError):
             if attempt == settings.max_reserve_retries - 1:
                 async with pool.acquire() as conn:
                     async with conn.transaction():
@@ -377,6 +382,11 @@ async def execute_checkout(
                             return 409, body
 
                         expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+                        shard_counts = {
+                            (sku, c.node_id): sc
+                            for c in candidates
+                            for sku, sc in c.shard_count_by_sku.items()
+                        }
                         await conn.execute(
                             """
                             INSERT INTO reservations (id, status, customer_lat, customer_lon, expires_at)
@@ -387,7 +397,6 @@ async def execute_checkout(
                             customer_lon,
                             expires_at,
                         )
-                        await reserve_sharded_plan(conn, reservation_id, plan)
                         await conn.execute(
                             """
                             INSERT INTO orders (
@@ -428,9 +437,10 @@ async def execute_checkout(
                             path,
                             order_id,
                         )
+                        await reserve_sharded_plan(conn, reservation_id, plan, shard_counts=shard_counts)
                         reserved_ok = True
                         break
-            except InsufficientNodeStockError:
+            except (InsufficientNodeStockError, asyncpg.exceptions.DeadlockDetectedError):
                 if attempt == settings.max_reserve_retries - 1:
                     async with pool.acquire() as conn:
                         async with conn.transaction():

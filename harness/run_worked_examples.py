@@ -72,10 +72,15 @@ async def we2_last_unit_race() -> None:
         DEFAULT_PAYMENT_URL,
     )
     async with httpx.AsyncClient(timeout=15.0) as c1, httpx.AsyncClient(timeout=15.0) as c2:
-        barrier = asyncio.Barrier(2)
+        go_event = asyncio.Event()
+        ready = 0
 
         async def shoot(client: httpx.AsyncClient, url: str) -> httpx.Response:
-            await barrier.wait()
+            nonlocal ready
+            ready += 1
+            if ready == 2:
+                go_event.set()
+            await go_event.wait()
             return await client.post(
                 f"{url}/checkout",
                 headers={"Idempotency-Key": f"we2-{uuid4()}"},

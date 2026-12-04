@@ -54,7 +54,7 @@ services:
       IDEMPOTENCY_LEASE_SECONDS: "15"
       PAYMENT_TIMEOUT_SECONDS: "1.5"
       CHAOS_HOOKS_ENABLED: "true"
-      DB_POOL_MAX: "45"
+      DB_POOL_MAX: "60"
     ports:
       - "8001:8000"
     depends_on:
@@ -84,7 +84,7 @@ services:
       IDEMPOTENCY_LEASE_SECONDS: "15"
       PAYMENT_TIMEOUT_SECONDS: "1.5"
       CHAOS_HOOKS_ENABLED: "true"
-      DB_POOL_MAX: "45"
+      DB_POOL_MAX: "60"
     ports:
       - "8002:8000"
     depends_on:
