@@ -35,6 +35,8 @@ async def run_dod(
     concurrency: int = 120,
     replay_sample: int = 500,
     kill_replica_mid_run: bool = True,
+    abandoned_reservations: int = 40,
+    abandoned_ttl_seconds: int = 8,
 ) -> dict:
     rng = random.Random(2026)
     dataset = generate_flash_sale_dataset(seed=2026, target_sellable_units=1200)
@@ -90,7 +92,7 @@ async def run_dod(
                         latencies_ms.append((time.perf_counter() - t_start) * 1000.0)
                         sc = str(resp.status)
                         status_counts[sc] = status_counts.get(sc, 0) + 1
-                        if resp.status in (201, 202, 402, 409):
+                        if resp.status in (201, 202, 402, 409, 503):
                             recorded_outcomes.append((key, payload, resp.status, json.loads(body_bytes)))
                 except Exception:
                     transport_errors += 1
@@ -101,17 +103,31 @@ async def run_dod(
                 print(f"Injecting mid-run SIGKILL on api-1 ({api1_cid[:12]})...")
                 _run(["docker", "kill", "--signal=SIGKILL", api1_cid])
 
+        async def fire_abandoned_hold(idx: int) -> None:
+            sku = rng.choice(skus)
+            try:
+                async with session.post(
+                    "/reservations",
+                    headers={"Idempotency-Key": f"dod-abandoned-{idx}-{uuid4().hex[:6]}"},
+                    json={"items": [{"sku_id": sku, "qty": 1}], "ttl_seconds": abandoned_ttl_seconds},
+                ) as resp:
+                    await resp.read()
+            except Exception:
+                pass
+
         t0 = time.perf_counter()
         tasks = [asyncio.create_task(fire_one(k, p)) for k, p in requests_spec]
+        for idx in range(abandoned_reservations):
+            tasks.append(asyncio.create_task(fire_abandoned_hold(idx)))
         if kill_replica_mid_run and api1_cid:
             tasks.append(asyncio.create_task(killer()))
         await asyncio.gather(*tasks)
         elapsed_burst = time.perf_counter() - t0
 
-        # Wait for all PAYMENT_UNKNOWN & crashed sagas on surviving api-2 to settle
+        # Wait for all PAYMENT_UNKNOWN, crashed sagas, AND abandoned reservations to settle to 0 reserved
         conn = await asyncpg.connect(DEFAULT_DB_URL)
         try:
-            for _ in range(90):
+            for _ in range(120):
                 pending = await conn.fetchval(
                     """
                     SELECT COUNT(*) FROM orders
@@ -161,6 +177,7 @@ async def run_dod(
     latencies_ms.sort()
     summary = {
         "total_checkouts": total_checkouts,
+        "abandoned_reservations_mixed": abandoned_reservations,
         "burst_duration_sec": round(elapsed_burst, 2),
         "throughput_rps": round(total_checkouts / elapsed_burst, 1),
         "latency_ms": {
@@ -189,6 +206,8 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=5000)
     parser.add_argument("--concurrency", type=int, default=120)
     parser.add_argument("--replays", type=int, default=500)
+    parser.add_argument("--abandoned", type=int, default=40)
+    parser.add_argument("--abandoned-ttl", type=int, default=8)
     parser.add_argument("--no-kill", action="store_true")
     args = parser.parse_args()
 
@@ -199,5 +218,7 @@ if __name__ == "__main__":
             concurrency=args.concurrency,
             replay_sample=args.replays,
             kill_replica_mid_run=not args.no_kill,
+            abandoned_reservations=args.abandoned,
+            abandoned_ttl_seconds=args.abandoned_ttl,
         )
     )

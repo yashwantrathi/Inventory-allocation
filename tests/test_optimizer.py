@@ -143,3 +143,74 @@ def test_normalize_demand_and_haversine():
     assert d == {"A": 1, "B": 5}
     assert haversine_km(12.9716, 77.5946, 12.9716, 77.5946) == 0.0
     assert 5.0 < haversine_km(0.0, 0.0, 10.0 / 111.1949, 0.0) < 10.1
+
+
+def test_dominance_pruning_does_not_prune_needed_split_pair():
+    """
+    Regression test for dominance-pruning bug:
+    demand = {A: 2, B: 2}.
+    N4 (3km)={A:1}, N5 (4km)={B:1}, N0 (5km)={A:1, B:1}, N1 (6km)={A:1, B:1}.
+    Optimal is {N0, N1} = 2 shipments (11 km). Previously N0 pruned N1, forcing 3 shipments.
+    """
+    demand = {"A": 2, "B": 2}
+    cands = [
+        _node("N4", 3.0, {"A": 1}),
+        _node("N5", 4.0, {"B": 1}),
+        _node("N0", 5.0, {"A": 1, "B": 1}),
+        _node("N1", 6.0, {"A": 1, "B": 1}),
+    ]
+    plan = solve_optimal_allocation(demand, cands)
+    assert plan.feasible
+    assert plan.shipments_count == 2
+    assert plan.total_distance_km == 11.0
+    assert {a.node_id for a in plan.assignments} == {"N0", "N1"}
+
+
+def test_exhaustive_brute_force_equivalence_on_random_instances():
+    """
+    Prove exact optimality of solve_optimal_allocation against exhaustive 2^N brute force
+    across 200 randomized multi-SKU, multi-unit, heterogeneous-distance instances.
+    """
+    import itertools
+    import random
+
+    rng = random.Random(202612)
+    skus = ["A", "B", "C", "D", "E"]
+
+    for _ in range(200):
+        n_skus = rng.randint(2, 5)
+        chosen_skus = skus[:n_skus]
+        demand = {s: rng.randint(1, 3) for s in chosen_skus}
+        n_nodes = rng.randint(3, 9)
+        cands = []
+        for j in range(n_nodes):
+            avail = {s: rng.randint(0, 3) for s in chosen_skus if rng.random() < 0.7}
+            cands.append(_node(f"N{j}", round(rng.uniform(1.0, 80.0), 2), avail))
+
+        # Exhaustive brute-force minimum (shipments_count, round(sum_distance, 4))
+        bf_best: tuple[int, float] | None = None
+        for r in range(1, n_nodes + 1):
+            if bf_best is not None and r > bf_best[0]:
+                break
+            for subset in itertools.combinations(cands, r):
+                if all(
+                    sum(c.available_by_sku.get(s, 0) for c in subset) >= q
+                    for s, q in demand.items()
+                ):
+                    score = (r, round(sum(c.distance_km for c in subset), 4))
+                    if bf_best is None or score < bf_best:
+                        bf_best = score
+
+        plan = solve_optimal_allocation(demand, cands, max_nodes_visited=50000, time_budget_ms=500.0)
+        if bf_best is None:
+            assert not plan.feasible
+        else:
+            assert plan.feasible
+            assert (plan.shipments_count, round(plan.total_distance_km, 4)) == bf_best
+            # Verify assigned quantities satisfy exact demand without exceeding node availability
+            by_sku: dict[str, int] = {}
+            cand_map = {c.node_id: c for c in cands}
+            for a in plan.assignments:
+                assert 1 <= a.qty <= cand_map[a.node_id].available_by_sku.get(a.sku_id, 0)
+                by_sku[a.sku_id] = by_sku.get(a.sku_id, 0) + a.qty
+            assert by_sku == demand

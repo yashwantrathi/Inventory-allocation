@@ -1,8 +1,27 @@
 """Unit tests for idempotency hashing and shard-level inventory conservation."""
 
 import random
+from uuid import uuid4
+
+import pytest
 
 from app.idempotency import compute_request_hash
+from app.models import CheckoutRequest
+
+
+def test_checkout_request_mutual_exclusivity():
+    # Valid: only reservation_id
+    r1 = CheckoutRequest(reservation_id=uuid4())
+    assert r1.reservation_id is not None
+    # Valid: only items
+    r2 = CheckoutRequest(items=[{"sku_id": "A", "qty": 1}])
+    assert len(r2.items) == 1
+    # Invalid: neither
+    with pytest.raises(ValueError):
+        CheckoutRequest()
+    # Invalid: both simultaneously
+    with pytest.raises(ValueError):
+        CheckoutRequest(reservation_id=uuid4(), items=[{"sku_id": "A", "qty": 1}])
 
 
 def test_request_hash_canonical_key_ordering():
