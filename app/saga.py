@@ -1,0 +1,544 @@
+"""Checkout saga orchestration, compensation, and crash recovery."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from typing import Any, Optional
+from uuid import UUID, uuid4
+
+import asyncpg
+
+from app.config import settings
+from app.idempotency import complete_idempotency
+from app.inventory import (
+    InsufficientNodeStockError,
+    InsufficientStockError,
+    fetch_candidate_nodes,
+    finalize_allocation_and_confirm,
+    release_reservation_shards,
+    reserve_sharded_plan,
+)
+from app.models import CheckoutRequest, ReserveRequest
+from app.optimizer import (
+    normalize_demand,
+    solve_optimal_allocation,
+)
+from app.payment_client import charge_payment, query_payment_status
+
+
+def _format_dt(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+async def build_order_payload(conn: asyncpg.Connection, order_id: UUID) -> dict[str, Any]:
+    """Serialize canonical order response from DB state."""
+    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+    if order is None:
+        raise RuntimeError(f"Order {order_id} not found")
+
+    allocs = await conn.fetch(
+        """
+        SELECT sku_id, node_id, SUM(qty)::INT AS qty, MAX(distance_km) AS distance_km
+        FROM allocations
+        WHERE order_id = $1
+        GROUP BY sku_id, node_id
+        ORDER BY node_id ASC, sku_id ASC
+        """,
+        order_id,
+    )
+    distinct_nodes = {a["node_id"]: float(a["distance_km"]) for a in allocs}
+
+    return {
+        "order_id": str(order["id"]),
+        "reservation_id": str(order["reservation_id"]),
+        "status": order["status"],
+        "amount_cents": int(order["amount_cents"]),
+        "payment_tx_id": order["payment_tx_id"],
+        "payment_error": order["payment_error"],
+        "shipments_count": len(distinct_nodes),
+        "total_distance_km": round(sum(distinct_nodes.values()), 4),
+        "allocations": [
+            {
+                "sku_id": a["sku_id"],
+                "node_id": a["node_id"],
+                "qty": int(a["qty"]),
+                "distance_km": round(float(a["distance_km"]), 4),
+            }
+            for a in allocs
+        ],
+        "created_at": _format_dt(order["created_at"]),
+        "updated_at": _format_dt(order["updated_at"]),
+    }
+
+
+async def create_reservation(
+    pool: asyncpg.Pool,
+    req: ReserveRequest,
+    idem_key: str,
+    method: str,
+    path: str,
+) -> tuple[int, dict[str, Any]]:
+    """Reserve cart lines with TTL and store idempotency response."""
+    demand = normalize_demand([(item.sku_id, item.qty) for item in req.items])
+    ttl = req.ttl_seconds if req.ttl_seconds is not None else settings.reservation_ttl_seconds
+
+    for attempt in range(settings.max_reserve_retries):
+        reservation_id = uuid4()
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    candidates = await fetch_candidate_nodes(
+                        conn, list(demand.keys()), req.customer_lat, req.customer_lon
+                    )
+                    plan = solve_optimal_allocation(
+                        demand,
+                        candidates,
+                        max_nodes_visited=settings.optimizer_max_nodes_visited,
+                        time_budget_ms=settings.optimizer_time_budget_ms,
+                    )
+                    if not plan.feasible:
+                        err_body = {
+                            "error": "OUT_OF_STOCK",
+                            "message": "Insufficient online-sellable inventory across all fulfilment nodes",
+                        }
+                        await complete_idempotency(conn, idem_key, method, path, 409, err_body)
+                        return 409, err_body
+
+                    expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+                    await conn.execute(
+                        """
+                        INSERT INTO reservations (id, status, customer_lat, customer_lon, expires_at)
+                        VALUES ($1, 'ACTIVE', $2, $3, $4)
+                        """,
+                        reservation_id,
+                        req.customer_lat,
+                        req.customer_lon,
+                        expires_at,
+                    )
+                    await reserve_sharded_plan(conn, reservation_id, plan)
+
+                    # Aggregate lines by (sku_id, node_id) for clean response
+                    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+                    for a in plan.assignments:
+                        k = (a.sku_id, a.node_id)
+                        if k not in grouped:
+                            grouped[k] = {
+                                "sku_id": a.sku_id,
+                                "node_id": a.node_id,
+                                "qty": 0,
+                                "distance_km": a.distance_km,
+                            }
+                        grouped[k]["qty"] += a.qty
+
+                    body = {
+                        "reservation_id": str(reservation_id),
+                        "status": "ACTIVE",
+                        "expires_at": _format_dt(expires_at),
+                        "lines": list(grouped.values()),
+                        "allocation_explanation": plan.explanation,
+                    }
+                    await complete_idempotency(conn, idem_key, method, path, 201, body)
+                    return 201, body
+        except InsufficientNodeStockError:
+            if attempt == settings.max_reserve_retries - 1:
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        err_body = {
+                            "error": "OUT_OF_STOCK",
+                            "message": "Contended stock exhausted during reservation",
+                        }
+                        await complete_idempotency(conn, idem_key, method, path, 409, err_body)
+                        return 409, err_body
+            await asyncio.sleep(0.005 * (attempt + 1))
+
+    return 409, {"error": "OUT_OF_STOCK", "message": "Unable to reserve stock"}
+
+
+async def release_reservation(
+    pool: asyncpg.Pool,
+    reservation_id: UUID,
+    idem_key: str,
+    method: str,
+    path: str,
+) -> tuple[int, dict[str, Any]]:
+    """Explicitly release an ACTIVE reservation back to available stock."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            res = await conn.fetchrow(
+                "SELECT id, status FROM reservations WHERE id = $1 FOR UPDATE",
+                reservation_id,
+            )
+            if res is None:
+                body = {"error": "RESERVATION_NOT_FOUND"}
+                await complete_idempotency(conn, idem_key, method, path, 404, body)
+                return 404, body
+
+            if res["status"] != "ACTIVE":
+                body = {
+                    "error": "RESERVATION_NOT_ACTIVE",
+                    "status": res["status"],
+                }
+                await complete_idempotency(conn, idem_key, method, path, 409, body)
+                return 409, body
+
+            released = await release_reservation_shards(conn, reservation_id)
+            await conn.execute(
+                """
+                UPDATE reservations
+                SET status = 'RELEASED', updated_at = NOW()
+                WHERE id = $1
+                """,
+                reservation_id,
+            )
+            body = {
+                "reservation_id": str(reservation_id),
+                "status": "RELEASED",
+                "released_units": released,
+            }
+            await complete_idempotency(conn, idem_key, method, path, 200, body)
+            return 200, body
+
+
+async def _compensate_order(
+    conn: asyncpg.Connection,
+    order_id: UUID,
+    reservation_id: UUID,
+    new_status: str,
+    error_reason: Optional[str],
+) -> None:
+    """Release reserved stock back to available shards and finalize declined/failed order."""
+    res = await conn.fetchrow(
+        "SELECT id, status FROM reservations WHERE id = $1 FOR UPDATE",
+        reservation_id,
+    )
+    if res is not None and res["status"] in ("ACTIVE", "CHECKOUT_IN_PROGRESS"):
+        await release_reservation_shards(conn, reservation_id)
+        await conn.execute(
+            "UPDATE reservations SET status = 'RELEASED', updated_at = NOW() WHERE id = $1",
+            reservation_id,
+        )
+
+    await conn.execute(
+        """
+        UPDATE orders
+        SET status = $2,
+            payment_error = COALESCE($3, payment_error),
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            next_reconcile_at = NULL,
+            updated_at = NOW()
+        WHERE id = $1
+        """,
+        order_id,
+        new_status,
+        error_reason,
+    )
+
+
+async def execute_checkout(
+    pool: asyncpg.Pool,
+    req: CheckoutRequest,
+    idem_key: str,
+    method: str,
+    path: str,
+    chaos_pause_after_payment_ms: int = 0,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Execute the 3-step checkout saga:
+      1. Reserve / confirm reservation -> persist PAYMENT_PENDING order
+      2. Charge external payment provider (outside DB transaction!)
+      3. Allocate & confirm OR handle DECLINED/UNKNOWN
+    """
+    order_id = uuid4()
+    payment_key = f"pay-{order_id}"
+    ttl = req.ttl_seconds if req.ttl_seconds is not None else settings.reservation_ttl_seconds
+
+    # --- STEP 1: Confirm existing reservation OR reserve inline items ---
+    demand: dict[str, int] = {}
+    reservation_id: Optional[UUID] = req.reservation_id
+    customer_lat = req.customer_lat
+    customer_lon = req.customer_lon
+
+    if reservation_id is not None:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                res = await conn.fetchrow(
+                    "SELECT * FROM reservations WHERE id = $1 FOR UPDATE",
+                    reservation_id,
+                )
+                if res is None:
+                    body = {"error": "RESERVATION_NOT_FOUND"}
+                    await complete_idempotency(conn, idem_key, method, path, 404, body)
+                    return 404, body
+
+                now_utc = datetime.now(timezone.utc)
+                if res["status"] == "ACTIVE" and res["expires_at"] <= now_utc:
+                    await release_reservation_shards(conn, reservation_id)
+                    await conn.execute(
+                        "UPDATE reservations SET status = 'EXPIRED', updated_at = NOW() WHERE id = $1",
+                        reservation_id,
+                    )
+                    body = {"error": "RESERVATION_EXPIRED", "reservation_id": str(reservation_id)}
+                    await complete_idempotency(conn, idem_key, method, path, 409, body)
+                    return 409, body
+
+                if res["status"] != "ACTIVE":
+                    body = {
+                        "error": "RESERVATION_NOT_ACTIVE",
+                        "status": res["status"],
+                        "reservation_id": str(reservation_id),
+                    }
+                    await complete_idempotency(conn, idem_key, method, path, 409, body)
+                    return 409, body
+
+                rlines = await conn.fetch(
+                    "SELECT sku_id, qty FROM reservation_lines WHERE reservation_id = $1",
+                    reservation_id,
+                )
+                demand = normalize_demand([(r["sku_id"], int(r["qty"])) for r in rlines])
+                customer_lat = float(res["customer_lat"])
+                customer_lon = float(res["customer_lon"])
+
+                await conn.execute(
+                    "UPDATE reservations SET status = 'CHECKOUT_IN_PROGRESS', updated_at = NOW() WHERE id = $1",
+                    reservation_id,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO orders (
+                        id, reservation_id, status, amount_cents, card_token,
+                        customer_lat, customer_lon, requested_items,
+                        payment_idempotency_key, lease_owner, lease_expires_at,
+                        idempotency_key, idempotency_method, idempotency_path
+                    )
+                    VALUES (
+                        $1, $2, 'PAYMENT_PENDING', $3, $4,
+                        $5, $6, $7::JSONB,
+                        $8, $9, NOW() + make_interval(secs => $10),
+                        $11, $12, $13
+                    )
+                    """,
+                    order_id,
+                    reservation_id,
+                    req.amount_cents,
+                    req.card_token,
+                    customer_lat,
+                    customer_lon,
+                    json.dumps(demand),
+                    payment_key,
+                    settings.replica_id,
+                    float(settings.saga_lease_seconds),
+                    idem_key,
+                    method,
+                    path,
+                )
+                await conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET order_id = $4, updated_at = NOW()
+                    WHERE idempotency_key = $1 AND method = $2 AND path = $3
+                    """,
+                    idem_key,
+                    method,
+                    path,
+                    order_id,
+                )
+    else:
+        assert req.items is not None
+        demand = normalize_demand([(i.sku_id, i.qty) for i in req.items])
+        reserved_ok = False
+        for attempt in range(settings.max_reserve_retries):
+            reservation_id = uuid4()
+            try:
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        candidates = await fetch_candidate_nodes(
+                            conn, list(demand.keys()), customer_lat, customer_lon
+                        )
+                        plan = solve_optimal_allocation(
+                            demand,
+                            candidates,
+                            max_nodes_visited=settings.optimizer_max_nodes_visited,
+                            time_budget_ms=settings.optimizer_time_budget_ms,
+                        )
+                        if not plan.feasible:
+                            body = {
+                                "error": "OUT_OF_STOCK",
+                                "message": "Insufficient online-sellable stock across all nodes",
+                            }
+                            await complete_idempotency(conn, idem_key, method, path, 409, body)
+                            return 409, body
+
+                        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+                        await conn.execute(
+                            """
+                            INSERT INTO reservations (id, status, customer_lat, customer_lon, expires_at)
+                            VALUES ($1, 'CHECKOUT_IN_PROGRESS', $2, $3, $4)
+                            """,
+                            reservation_id,
+                            customer_lat,
+                            customer_lon,
+                            expires_at,
+                        )
+                        await reserve_sharded_plan(conn, reservation_id, plan)
+                        await conn.execute(
+                            """
+                            INSERT INTO orders (
+                                id, reservation_id, status, amount_cents, card_token,
+                                customer_lat, customer_lon, requested_items,
+                                payment_idempotency_key, lease_owner, lease_expires_at,
+                                idempotency_key, idempotency_method, idempotency_path
+                            )
+                            VALUES (
+                                $1, $2, 'PAYMENT_PENDING', $3, $4,
+                                $5, $6, $7::JSONB,
+                                $8, $9, NOW() + make_interval(secs => $10),
+                                $11, $12, $13
+                            )
+                            """,
+                            order_id,
+                            reservation_id,
+                            req.amount_cents,
+                            req.card_token,
+                            customer_lat,
+                            customer_lon,
+                            json.dumps(demand),
+                            payment_key,
+                            settings.replica_id,
+                            float(settings.saga_lease_seconds),
+                            idem_key,
+                            method,
+                            path,
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE idempotency_keys
+                            SET order_id = $4, updated_at = NOW()
+                            WHERE idempotency_key = $1 AND method = $2 AND path = $3
+                            """,
+                            idem_key,
+                            method,
+                            path,
+                            order_id,
+                        )
+                        reserved_ok = True
+                        break
+            except InsufficientNodeStockError:
+                if attempt == settings.max_reserve_retries - 1:
+                    async with pool.acquire() as conn:
+                        async with conn.transaction():
+                            body = {
+                                "error": "OUT_OF_STOCK",
+                                "message": "Contended stock exhausted during checkout",
+                            }
+                            await complete_idempotency(conn, idem_key, method, path, 409, body)
+                            return 409, body
+                await asyncio.sleep(0.005 * (attempt + 1))
+        if not reserved_ok:
+            return 409, {"error": "OUT_OF_STOCK"}
+
+    assert reservation_id is not None
+
+    # --- STEP 2: Charge External Payment Service (NO DB locks held!) ---
+    pay_res = await charge_payment(payment_key, str(order_id), req.amount_cents, req.card_token)
+
+    if pay_res.state == "DECLINED":
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT id FROM orders WHERE id = $1 FOR UPDATE", order_id)
+                await _compensate_order(
+                    conn, order_id, reservation_id, "PAYMENT_DECLINED", pay_res.error
+                )
+                body = await build_order_payload(conn, order_id)
+                body["error"] = "PAYMENT_DECLINED"
+                await complete_idempotency(conn, idem_key, method, path, 402, body, order_id)
+                return 402, body
+
+    if pay_res.state == "UNKNOWN":
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT id FROM orders WHERE id = $1 FOR UPDATE", order_id)
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'PAYMENT_UNKNOWN',
+                        payment_error = $2,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        next_reconcile_at = NOW() + INTERVAL '1 second',
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order_id,
+                    pay_res.error,
+                )
+                body = await build_order_payload(conn, order_id)
+                await complete_idempotency(conn, idem_key, method, path, 202, body, order_id)
+                return 202, body
+
+    # --- STEP 2.5: Persist PAYMENT_SUCCEEDED before Step 3 Allocation ---
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                UPDATE orders
+                SET status = 'PAYMENT_SUCCEEDED',
+                    payment_tx_id = $2,
+                    lease_owner = $3,
+                    lease_expires_at = NOW() + make_interval(secs => $4),
+                    updated_at = NOW()
+                WHERE id = $1
+                """,
+                order_id,
+                pay_res.tx_id,
+                settings.replica_id,
+                float(settings.saga_lease_seconds),
+            )
+
+    # Optional chaos test pause (only active when CHAOS_HOOKS_ENABLED=true) to allow
+    # deterministic SIGKILL right between PAYMENT_SUCCEEDED and Step 3 Allocation.
+    if chaos_pause_after_payment_ms > 0 and os.getenv("CHAOS_HOOKS_ENABLED", "false").lower() == "true":
+        await asyncio.sleep(min(chaos_pause_after_payment_ms, 10000) / 1000.0)
+
+    # --- STEP 3: Allocate Fulfilment Nodes & Confirm Order ---
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            order_row = await conn.fetchrow(
+                "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE",
+                order_id,
+            )
+            if order_row["status"] == "PAYMENT_SUCCEEDED":
+                await finalize_allocation_and_confirm(
+                    conn, order_id, reservation_id, demand, customer_lat, customer_lon
+                )
+            body = await build_order_payload(conn, order_id)
+            status_code = 201 if body["status"] == "CONFIRMED" else 402
+            await complete_idempotency(conn, idem_key, method, path, status_code, body, order_id)
+            return status_code, body
+
+
+async def finish_idempotency_if_pending(conn: asyncpg.Connection, order: asyncpg.Record) -> None:
+    """When background recovery/reconciliation completes an interrupted saga, resolve idempotency key."""
+    if not order["idempotency_key"] or not order["idempotency_method"] or not order["idempotency_path"]:
+        return
+    body = await build_order_payload(conn, order["id"])
+    st = body["status"]
+    code = 201 if st == "CONFIRMED" else (402 if st in ("PAYMENT_DECLINED", "FAILED") else 202)
+    if st in ("PAYMENT_DECLINED", "FAILED"):
+        body["error"] = st
+    await complete_idempotency(
+        conn,
+        order["idempotency_key"],
+        order["idempotency_method"],
+        order["idempotency_path"],
+        code,
+        body,
+        order["id"],
+    )
