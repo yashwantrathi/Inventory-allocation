@@ -361,6 +361,12 @@ async def post_checkout(
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     chaos_pause_before_ms: int = Header(default=0, alias="X-Chaos-Pause-Before-Payment-Ms"),
     chaos_pause_ms: int = Header(default=0, alias="X-Chaos-Pause-After-Payment-Ms"),
+    chaos_pause_during_confirm_ms: int = Header(
+        default=0, alias="X-Chaos-Pause-During-Confirm-Ms"
+    ),
+    chaos_pause_before_idem_ms: int = Header(
+        default=0, alias="X-Chaos-Pause-Before-Idem-Persist-Ms"
+    ),
 ) -> JSONResponse:
     key = _require_idempotency_key(idempotency_key)
     pool = get_pool()
@@ -385,6 +391,8 @@ async def post_checkout(
             "/checkout",
             chaos_pause_before_payment_ms=chaos_pause_before_ms,
             chaos_pause_after_payment_ms=chaos_pause_ms,
+            chaos_pause_during_confirm_ms=chaos_pause_during_confirm_ms,
+            chaos_pause_before_idem_ms=chaos_pause_before_idem_ms,
         )
         return JSONResponse(status_code=status_code, content=body)
     except Exception:

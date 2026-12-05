@@ -135,7 +135,9 @@ async def create_reservation(
                         reservation_id,
                         plan,
                         shard_counts=shard_counts,
-                        allow_blocking_fallback=(attempt == settings.max_reserve_retries - 1),
+                        allow_blocking_fallback=(
+                            attempt >= max(1, settings.max_reserve_retries - 2)
+                        ),
                     )
 
                     # Aggregate lines by (sku_id, node_id) for clean response
@@ -267,6 +269,8 @@ async def execute_checkout(
     path: str,
     chaos_pause_before_payment_ms: int = 0,
     chaos_pause_after_payment_ms: int = 0,
+    chaos_pause_during_confirm_ms: int = 0,
+    chaos_pause_before_idem_ms: int = 0,
 ) -> tuple[int, dict[str, Any]]:
     """
     Execute the 3-step checkout saga:
@@ -451,12 +455,14 @@ async def execute_checkout(
                             order_id,
                         )
                         await reserve_sharded_plan(
-                        conn,
-                        reservation_id,
-                        plan,
-                        shard_counts=shard_counts,
-                        allow_blocking_fallback=(attempt == settings.max_reserve_retries - 1),
-                    )
+                            conn,
+                            reservation_id,
+                            plan,
+                            shard_counts=shard_counts,
+                            allow_blocking_fallback=(
+                                attempt >= max(1, settings.max_reserve_retries - 2)
+                            ),
+                        )
                         reserved_ok = True
                         break
             except (InsufficientNodeStockError, asyncpg.exceptions.DeadlockDetectedError):
@@ -598,19 +604,43 @@ async def execute_checkout(
         await asyncio.sleep(min(chaos_pause_after_payment_ms, 10000) / 1000.0)
 
     # --- STEP 3: Allocate Fulfilment Nodes & Confirm Order ---
-    async def _do_step3(conn: asyncpg.Connection) -> tuple[int, dict[str, Any]]:
+    split_idem_chaos = (
+        chaos_pause_before_idem_ms > 0
+        and os.getenv("CHAOS_HOOKS_ENABLED", "false").lower() == "true"
+    )
+
+    async def _do_step3(conn: asyncpg.Connection) -> Optional[tuple[int, dict[str, Any]]]:
         order_row = await conn.fetchrow(
             "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE",
             order_id,
         )
         if order_row["status"] == "PAYMENT_SUCCEEDED":
             await finalize_allocation_and_confirm(
-                conn, order_id, reservation_id, demand, customer_lat, customer_lon
+                conn,
+                order_id,
+                reservation_id,
+                demand,
+                customer_lat,
+                customer_lon,
+                chaos_pause_during_confirm_ms=chaos_pause_during_confirm_ms,
             )
+        if split_idem_chaos:
+            return None
+        return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
+
+    step3_res = await run_tx_with_deadlock_retry(
+        pool, _do_step3, max_retries=settings.max_reserve_retries
+    )
+    if step3_res is not None:
+        return step3_res
+
+    await asyncio.sleep(min(chaos_pause_before_idem_ms, 10000) / 1000.0)
+
+    async def _do_persist_idem(conn: asyncpg.Connection) -> tuple[int, dict[str, Any]]:
         return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
 
     return await run_tx_with_deadlock_retry(
-        pool, _do_step3, max_retries=settings.max_reserve_retries
+        pool, _do_persist_idem, max_retries=settings.max_reserve_retries
     )
 
 

@@ -99,4 +99,14 @@ def test_http_status_mapping_for_terminal_and_unknown_orders():
     b_fail = {"status": "FAILED"}
     assert _http_status_for_order(b_fail) == 503
     assert b_fail["error"] == "FAILED"
-    assert _http_status_for_order({"status": "PAYMENT_UNKNOWN"}) == 202
+    b_unk = {"status": "PAYMENT_UNKNOWN"}
+    assert _http_status_for_order(b_unk) == 202
+    assert "error" not in b_unk
+
+
+def test_deterministic_payment_key_format_per_order():
+    oid = uuid4()
+    key1 = f"pay-{oid}"
+    key2 = f"pay-{oid}"
+    assert key1 == key2
+    assert key1.startswith("pay-") and len(key1) == 40

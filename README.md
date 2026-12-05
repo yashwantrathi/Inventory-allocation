@@ -24,7 +24,7 @@ See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency 
 - **In-Flight Idempotency Coalescing**: Every write requires `Idempotency-Key` (`400` if missing, `422` on payload mismatch). Concurrent duplicates wait for the active owner and return the exact original status code and JSON body.
 - **Level 2 & Level 3 Extensions**:
   - Strictly beats greedy split-shipment rate (`34.0%` vs `98.5%` on 200 multi-SKU carts).
-  - Survives `SIGKILL` across `PAYMENT_PENDING` (pre-gateway, post-gateway, `503` unreachable) and `PAYMENT_SUCCEEDED` with zero leaked reservations.
+  - Survives `SIGKILL` across all 6 crash points (`PAYMENT_PENDING` pre-gateway, post-gateway, `PAYMENT_UNKNOWN`, `PAYMENT_SUCCEEDED`, mid-Step-3 confirmation, and mid-idempotency persistence) with zero leaked reservations.
   - Hot-SKU sharded counters (`4.55x` `/reservations` and `2.71x` `/checkout` throughput gain).
   - Allocation Explanation API (`GET /orders/{order_id}/allocation-explanation` and `POST /allocations/plan`).
 
@@ -45,7 +45,7 @@ See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency 
     ├── generator.py                 # 5 warehouses + 200 stores + 50 SKUs (~1,200 units) generator
     ├── invariant_checker.py         # Direct Postgres + payment-ledger conservation verifier
     ├── run_worked_examples.py       # Automated runner for all 8 worked examples + SIGKILL
-    ├── run_adversarial_tests.py     # 15 adversarial edge/chaos tests (expiry, 503/pending SIGKILL, stale lease, splits, contention)
+    ├── run_adversarial_tests.py     # Adversarial edge/chaos suite (19 tests: expiry, 6 SIGKILL points, SKIP LOCKED, rebalance, contention)
     ├── test_real_5min_expiry.py     # Genuine 300-second default-TTL automatic expiry verifier
     ├── run_dod.py                   # 5,000 concurrent checkouts + 40 abandoned holds + SIGKILL + 500 replays
     ├── benchmark_allocation.py      # Greedy vs Branch-and-Bound split-shipment benchmark
@@ -78,9 +78,12 @@ Services exposed locally:
 - Mock Payment Gateway: `http://127.0.0.1:8090`
 - PostgreSQL 16: `postgresql://postgres:postgres@127.0.0.1:5432/inventory`
 
-### 2. Set Up Python Virtual Environment for Tests & Harness
+### 2. Optional Environment Configuration & Python Virtual Environment
 
 ```powershell
+# Optional: copy .env.example to .env to customize ports, leases, or DB URL
+Copy-Item .env.example .env
+
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -91,13 +94,13 @@ python -m venv .venv
 ### 3. Run Tests, Harness, and Benchmarks
 
 ```powershell
-# 1. Unit, exhaustive brute-force optimizer equivalence & property tests (expected: 14 passed)
+# 1. Unit, exhaustive brute-force optimizer equivalence & property tests (expected: 16 passed)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # 2. All 8 worked examples including live SIGKILL mid-saga (expected: ALL 8 PASSED)
 .\.venv\Scripts\python.exe -m harness.run_worked_examples
 
-# 3. 15 adversarial edge & chaos tests (expected: ALL 15 PASSED)
+# 3. Full adversarial edge & chaos suite (expected: ALL ADVERSARIAL TESTS (Tests 1-17) PASSED)
 .\.venv\Scripts\python.exe -m harness.run_adversarial_tests
 
 # 4. Allocation split-shipment benchmark vs greedy (expected: ~34% vs ~98.5% split rate)
@@ -135,6 +138,7 @@ python -m venv .venv
 | `MAX_RECONCILE_ATTEMPTS` | `30` | Attempts before slowing unverified holds to 60 s poll |
 | `OPTIMIZER_MAX_NODES_VISITED` | `5000` | Branch-and-Bound search node cap |
 | `OPTIMIZER_TIME_BUDGET_MS` | `20.0` | Branch-and-Bound CPU time budget per order |
+| `MAX_RESERVE_RETRIES` | `5` | Bounded contention/re-plan attempts before `409 OUT_OF_STOCK` |
 | `CHAOS_HOOKS_ENABLED` | `false` (`true` in Compose) | Enables test-only `X-Chaos-Pause-*` headers |
 | `DB_POOL_MAX` | `35` (`60` in Compose) | Max `asyncpg` connections per API replica |
 

@@ -142,7 +142,11 @@ async def run_dod(
         finally:
             await conn.close()
 
-        # Replay 500 random idempotency keys and verify identical responses + zero new orders
+        # Replay 500 random idempotency keys and verify identical responses + zero new orders & charges
+        async with session.get(f"{DEFAULT_PAYMENT_URL}/stats") as ps_before_resp:
+            ps_before = await ps_before_resp.json()
+        charges_before_replay = int(ps_before["total_attempts"])
+
         sample = rng.sample(recorded_outcomes, k=min(replay_sample, len(recorded_outcomes)))
         replay_mismatches = 0
         for key, payload, expected_code, expected_body in sample:
@@ -158,6 +162,10 @@ async def run_dod(
                         f"Replay mismatch for {key}: expected=({expected_code}, {expected_body}) "
                         f"got=({r.status}, {got_body})"
                     )
+
+        async with session.get(f"{DEFAULT_PAYMENT_URL}/stats") as ps_after_resp:
+            ps_after = await ps_after_resp.json()
+        charges_after_replay = int(ps_after["total_attempts"])
 
     conn = await asyncpg.connect(DEFAULT_DB_URL)
     try:
@@ -200,11 +208,19 @@ async def run_dod(
         "replay_mismatches": replay_mismatches,
         "orders_before_replay": orders_before_replay,
         "orders_after_replay": orders_after_replay,
+        "charges_before_replay": charges_before_replay,
+        "charges_after_replay": charges_after_replay,
+        "new_charges_on_replay": charges_after_replay - charges_before_replay,
         "invariants": inv_report,
     }
     print(json.dumps(summary, indent=2))
 
-    if replay_mismatches > 0 or orders_after_replay != orders_before_replay or not inv_report["passed"]:
+    if (
+        replay_mismatches > 0
+        or orders_after_replay != orders_before_replay
+        or charges_after_replay != charges_before_replay
+        or not inv_report["passed"]
+    ):
         sys.exit(1)
     return summary
 

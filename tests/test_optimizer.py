@@ -138,6 +138,23 @@ def test_search_budget_respected_and_deterministic():
     ]
 
 
+def test_wall_clock_time_budget_triggers_bounded_best():
+    # Demand=2 per SKU across partial 1-unit nodes prevents single-node pruning so >64 nodes are visited.
+    demand = {f"S{i}": 2 for i in range(10)}
+    cands = []
+    for j in range(25):
+        avail = {f"S{(j + offset) % 10}": 1 for offset in (0, 1, 3)}
+        cands.append(_node(f"N{j:02d}", float(j + 1), avail))
+
+    plan = solve_optimal_allocation(demand, cands, max_nodes_visited=500000, time_budget_ms=0.0)
+    assert plan.feasible
+    assert plan.search_status == "BOUNDED_BEST"
+    covered: dict[str, int] = {}
+    for a in plan.assignments:
+        covered[a.sku_id] = covered.get(a.sku_id, 0) + a.qty
+    assert covered == demand
+
+
 def test_normalize_demand_and_haversine():
     d = normalize_demand([("B", 2), ("A", 1), ("B", 3)])
     assert d == {"A": 1, "B": 5}

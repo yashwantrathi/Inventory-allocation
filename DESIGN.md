@@ -48,9 +48,23 @@ Every API replica is **stateless** and hosts identical async background loops co
 
 ## 4. Consistency Model & Concurrency Control
 
-- **Strict Serializability per inventory shard in PostgreSQL**: We chose PostgreSQL ACID row locks over Redis-only counters to avoid cache-DB dual-write divergence and split-brain during `kill -9`.
-- **No global table lock**: Locks apply only to the selected `(sku_id, node_id, shard_id)` rows.
-- **Deadlock freedom**: Lock hierarchy is strictly `orders -> reservations -> inventory_shards`, and all shard acquisitions (`reserve`, `release`, `confirm`, and Step 3 rebalance pre-locking of `old_pairs | new_pairs`) sort targets in canonical codepoint (`COLLATE "C"`) `(sku_id, node_id, shard_id)` ascending order. In Step 3, explanation metadata is built before acquiring shard row locks to minimize lock duration, and `run_tx_with_deadlock_retry` provides bounded retry protection against PostgreSQL `40P01` tuple-queue races.
+- **Physical Safety & Conservation Invariants**:
+
+```text
++----------------------------------------------------------------------------------+
+| SYSTEM INVARIANT BOX (Enforced in PostgreSQL + Verified by Harness & Direct SQL) |
++----------------------------------------------------------------------------------+
+| 1. Conservation: available + reserved + sold = initial_sellable (every shard)    |
+| 2. Non-Negativity: available >= 0, reserved >= 0, sold >= 0 (DB CHECK constraint)|
+| 3. Safety Stock: initial_sellable = GREATEST(0, on_hand_initial - safety_stock)  |
+| 4. Zero Leaked Holds: EXPIRED / RELEASED / DECLINED / FAILED -> reserved == 0    |
+| 5. Payment Parity: 1 CONFIRMED order == 1 CHARGED payment_key == 1 allocations   |
+| 6. Uncertainty Safety: PAYMENT_UNKNOWN never compensates or releases held stock  |
++----------------------------------------------------------------------------------+
+```
+
+- **Strict Serializability per inventory shard in PostgreSQL**: Row locks apply only to the selected `(sku_id, node_id, shard_id)` rows—never a global inventory lock.
+- **Deadlock freedom**: Lock hierarchy is strictly `orders -> reservations -> inventory_shards` (and `orders -> idempotency_keys` during dangling key recovery), and all shard acquisitions (`reserve`, `release`, `confirm`, and Step 3 rebalance pre-locking of `old_pairs | new_pairs`) sort targets in canonical codepoint (`COLLATE "C"`) `(sku_id, node_id, shard_id)` ascending order. In Step 3, explanation metadata is built before acquiring shard row locks to minimize lock duration. Postgres `EXPLAIN` verifies `inventory_shards_pkey` Index Scan on multi-shard `FOR UPDATE` queries, and `run_tx_with_deadlock_retry` (`app/db.py`) retries any residual `40P01` tuple-queue races cleanly with zero HTTP `500`s.
 
 ### Lock Acquisition Hierarchy
 
@@ -62,11 +76,11 @@ flowchart TD
     L3 --> L3B["Fallback / Release / Confirm:\nSELECT ... ORDER BY shard_id ASC FOR UPDATE"]
     L3 --> L3C["Step 3 SAVEPOINT Rebalance:\nPre-lock sorted(old_pairs | new_pairs) x shard_id ASC"]
 ```
-- **Hot-SKU Sharded Fast Path + Deterministic Split Fallback**:
+- **Hot-SKU Sharded Fast Path + Deterministic Split Fallback (`app/inventory.py`)**:
   1. Fast path probes a pseudo-random shard $s \in [0, K-1]$ with a single atomic `UPDATE ... WHERE available >= qty`.
   2. Fast path 2 (when $K > 1$) atomically claims any unlocked shard with `available >= qty` via `FOR UPDATE SKIP LOCKED` (`LIMIT 1`), avoiding lock convoys on depleted shards.
-  3. If no single unlocked shard has `>= qty`, fallback locks positive-stock shards of `(sku_id, node_id)` (`available > 0`) in ascending `shard_id` order (`FOR UPDATE`) and deducts across shards if `SUM(available) >= qty`.
-  4. If a concurrent buyer exhausted the planned node between planning and commit, the allocator re-plans against fresh availability (up to 5 retries) before returning `409 OUT_OF_STOCK`.
+  3. Multi-shard split fallback (`available > 0`) avoids `SKIP LOCKED` false `OUT_OF_STOCK` defects carefully: early retries (`attempt < max(1, max_reserve_retries - 2)`) run non-blocking `FOR UPDATE SKIP LOCKED` so concurrent buyers never pile into a lock convoy; later attempts (`attempt >= max(1, max_reserve_retries - 2)`) verify total committed `SUM(available) >= qty` and fall back to blocking `SELECT ... ORDER BY shard_id ASC FOR UPDATE` (waiting cleanly for transient shard locks to release, while leaving the final attempt free to re-plan onto another node if the contested node's stock was committed away).
+  4. Under heavy contention (80-way Test 15 with mixed `SKU-10` / `SKU_2` and `N-10` / `N_2`), any rare PostgreSQL `40P01` deadlock between unordered fast-path shard probes / index scans and blocking multi-shard acquisitions is absorbed by bounded retry (`max_reserve_retries=5` / `run_tx_with_deadlock_retry`), yielding zero `500`s and exact `sold = initial_sellable` utilization without premature `409`s.
 - **Idempotency with In-Flight Coalescing**:
   - Every write endpoint (`POST /reservations`, `DELETE /reservations/{id}`, `POST /checkout`) requires `Idempotency-Key`.
   - First writer inserts `(key, IN_PROGRESS, lease_expires_at)`. Concurrent duplicates check `request_hash` (`422` on mismatch), then poll every `40 ms` up to `25 s` until `COMPLETED` (or reclaim the row if `lease_expires_at` expires with `order_id IS NULL`).
@@ -179,9 +193,16 @@ sequenceDiagram
 | Abandoned cart hold | `reservations.expires_at <= NOW()` | Reaper via `FOR UPDATE SKIP LOCKED` restores stock within ~1 s |
 | Concurrent idempotent retry | `idempotency_keys` PK conflict | Polls until `COMPLETED` (or steals expired pre-saga lease with `order_id IS NULL`) |
 
-**Deliberate Scope Cuts & Remaining Risks**:
-- **Single PostgreSQL primary**: Eliminates distributed 2PC overhead and ensures strict linearizability, at the cost of Postgres being a SPOF without streaming HA (Patroni/Multi-AZ).
-- **Unverified `PAYMENT_UNKNOWN` hold retention**: After `max_reconcile_attempts=30`, unverified `PENDING`/`UNREACHABLE` orders intentionally remain in `PAYMENT_UNKNOWN` (retaining `reserved` stock and polling every `60 s`) rather than releasing stock and risking overselling a charged order. *Risk*: if the payment gateway stays permanently dark past 6 minutes, those `PAYMENT_UNKNOWN` holds remain `reserved` until the gateway recovers or an operator resolves them.
-- **Static `shard_count` per SKU/node at seed time**: Avoids online shard splitting complexity; an unexpected viral SKU keeps `K=4` until re-seeded.
-- **Per-order sequential optimization**: Trades cross-order wave batching for sub-millisecond checkout latency.
-- **Polling workers (`1 s` / `40 ms`)**: Simpler multi-replica coordination via Postgres row locks instead of Kafka/LISTEN-NOTIFY, trading up to ~1 s worker latency.
+**Why Not X? Architectural Trade-Offs**:
+- **Why not Redis / Lua counters?** Dual-writing Redis holds and PostgreSQL orders introduces crash-window split-brain on `kill -9` unless Redis becomes the system of record or requires complex reconciliation; Postgres ACID sharded counters (`K=16`) keep conservation (`CHECK`), holds, idempotency, and orders inside one serializable boundary per shard.
+- **Why not 2PC / XA across API, Postgres, and Payment Gateway?** External payment providers do not support distributed XA locks, and holding DB locks across external HTTP calls causes cascading pool exhaustion and deadlocks; a lease-fenced Saga releases all DB locks during HTTP payment I/O and reconciles ambiguity asynchronously.
+- **Why not Optimistic Concurrency Control (CAS version column) alone?** On hot flash-sale SKUs (`K=1` or single-unit shards), pure CAS suffers high retry thrashing; `K=16` shards + `SKIP LOCKED LIMIT 1` spreads writers across unlocked rows with linear throughput scaling.
+- **Why not a global ILP solver or cross-order wave batching?** Global cross-order batching increases checkout latency unpredictably; bounded Branch-and-Bound per order finishes in `< 0.5 ms` p95 with strict `O(1)` resource caps.
+- **Why not Kafka / external message broker outbox?** Polling PostgreSQL state tables via `FOR UPDATE SKIP LOCKED` eliminates extra broker operational surface while still providing atomic crash-safe claiming across multiple stateless API replicas.
+
+**Honest Known Limitations & Remaining Risks**:
+- **Manual-review payments (`PAYMENT_UNKNOWN` past `max_reconcile_attempts=30`)**: Unverified `PENDING`/`UNREACHABLE` orders retain their `reserved` stock hold permanently (`unverified_manual_review:*`, `60 s` slow-poll) until the gateway settles or an operator intervenes; there is no dedicated admin manual-override UI/endpoint in this scope, so sustained gateway outages tie up stock.
+- **`SKIP LOCKED` retry vs blocking behavior**: Early attempts skip locked shards to avoid convoys and retry with jitter (`~5-20 ms * (attempt+1)`); if a competing transaction holds a shard lock longer than the fast retries, attempt `3` blocks on `FOR UPDATE` (and attempt `4` re-plans or blocks once more). If multiple nodes suffer multi-second external lock stalls exceeding all 5 retries, a request can still return `409 OUT_OF_STOCK`.
+- **Optimizer budget and fallback**: Each order runs independently (no global wave batching) within a hard `5,000`-node / `20 ms` cap (`BOUNDED_BEST` incumbent fallback). At very high SKU/node density exceeding that cap, optimality is traded for bounded `<= 20 ms` checkout tail latency.
+- **Single-region / single-primary PostgreSQL**: All ACID guarantees rely on a single PostgreSQL 16 primary (`max_connections=300`, `60` connections/replica), making PostgreSQL both the vertical write ceiling and a single point of failure unless paired with Multi-AZ Patroni/streaming replication.
+- **Static shard counts (`K`) & `1 s` / `40 ms` polling**: `shard_count` is chosen at seed time rather than auto-split dynamically, and background workers / in-flight coalescing use polling rather than `LISTEN/NOTIFY`.

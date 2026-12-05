@@ -341,6 +341,33 @@ async def recover_crashed_sagas_once(pool: asyncpg.Pool) -> int:
                 pool, _recover_pending, max_retries=settings.max_reserve_retries
             )
 
+    # Also finalize expired IN_PROGRESS idempotency keys whose order already reached terminal/unknown status
+    # (e.g., if owner replica crashed mid-idempotency persistence right after committing CONFIRMED).
+    async def _recover_dangling_idempotency(conn: asyncpg.Connection) -> int:
+        dangling = await conn.fetch(
+            """
+            SELECT o.*
+            FROM orders o
+            JOIN idempotency_keys ik
+              ON ik.idempotency_key = o.idempotency_key
+             AND ik.method = o.idempotency_method
+             AND ik.path = o.idempotency_path
+            WHERE ik.status = 'IN_PROGRESS'
+              AND ik.lease_expires_at < NOW()
+              AND o.status IN ('CONFIRMED', 'PAYMENT_DECLINED', 'FAILED', 'PAYMENT_UNKNOWN')
+            ORDER BY ik.lease_expires_at ASC
+            LIMIT 25
+            FOR UPDATE OF o SKIP LOCKED
+            """
+        )
+        for order in dangling:
+            await finish_idempotency_if_pending(conn, order)
+        return len(dangling)
+
+    recovered += await run_tx_with_deadlock_retry(
+        pool, _recover_dangling_idempotency, max_retries=settings.max_reserve_retries
+    )
+
     return recovered
 
 

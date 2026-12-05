@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import random
 from typing import Any
 from uuid import UUID
@@ -324,6 +326,7 @@ async def finalize_allocation_and_confirm(
     demand: dict[str, int],
     customer_lat: float,
     customer_lon: float,
+    chaos_pause_during_confirm_ms: int = 0,
 ) -> dict[str, Any]:
     """
     Step 3 of saga: consolidate allocation if a strictly better shipment plan exists
@@ -611,5 +614,8 @@ async def finalize_allocation_and_confirm(
         order_id,
         json.dumps(final_explanation),
     )
+
+    if chaos_pause_during_confirm_ms > 0 and os.getenv("CHAOS_HOOKS_ENABLED", "false").lower() == "true":
+        await asyncio.sleep(min(chaos_pause_during_confirm_ms, 10000) / 1000.0)
 
     return final_explanation or {}
