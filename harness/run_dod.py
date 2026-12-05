@@ -143,29 +143,30 @@ async def run_dod(
             await conn.close()
 
         # Replay 500 random idempotency keys and verify identical responses + zero new orders & charges
-        async with session.get(f"{DEFAULT_PAYMENT_URL}/stats") as ps_before_resp:
-            ps_before = await ps_before_resp.json()
-        charges_before_replay = int(ps_before["total_attempts"])
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10.0)) as pay_session:
+            async with pay_session.get(f"{DEFAULT_PAYMENT_URL}/stats") as ps_before_resp:
+                ps_before = await ps_before_resp.json()
+            charges_before_replay = int(ps_before["total_attempts"])
 
-        sample = rng.sample(recorded_outcomes, k=min(replay_sample, len(recorded_outcomes)))
-        replay_mismatches = 0
-        for key, payload, expected_code, expected_body in sample:
-            async with session.post(
-                "/checkout",
-                headers={"Idempotency-Key": key},
-                json=payload,
-            ) as r:
-                got_body = await r.json()
-                if r.status != expected_code or got_body != expected_body:
-                    replay_mismatches += 1
-                    print(
-                        f"Replay mismatch for {key}: expected=({expected_code}, {expected_body}) "
-                        f"got=({r.status}, {got_body})"
-                    )
+            sample = rng.sample(recorded_outcomes, k=min(replay_sample, len(recorded_outcomes)))
+            replay_mismatches = 0
+            for key, payload, expected_code, expected_body in sample:
+                async with session.post(
+                    "/checkout",
+                    headers={"Idempotency-Key": key},
+                    json=payload,
+                ) as r:
+                    got_body = await r.json()
+                    if r.status != expected_code or got_body != expected_body:
+                        replay_mismatches += 1
+                        print(
+                            f"Replay mismatch for {key}: expected=({expected_code}, {expected_body}) "
+                            f"got=({r.status}, {got_body})"
+                        )
 
-        async with session.get(f"{DEFAULT_PAYMENT_URL}/stats") as ps_after_resp:
-            ps_after = await ps_after_resp.json()
-        charges_after_replay = int(ps_after["total_attempts"])
+            async with pay_session.get(f"{DEFAULT_PAYMENT_URL}/stats") as ps_after_resp:
+                ps_after = await ps_after_resp.json()
+            charges_after_replay = int(ps_after["total_attempts"])
 
     conn = await asyncpg.connect(DEFAULT_DB_URL)
     try:
