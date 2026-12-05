@@ -1,13 +1,34 @@
 """PostgreSQL async connection pool and schema bootstrap."""
 
+import asyncio
 import pathlib
-from typing import Optional
+from typing import Awaitable, Callable, Optional, TypeVar
 
 import asyncpg
 
 from app.config import settings
 
 _pool: Optional[asyncpg.Pool] = None
+T = TypeVar("T")
+
+
+async def run_tx_with_deadlock_retry(
+    pool: asyncpg.Pool,
+    fn: Callable[[asyncpg.Connection], Awaitable[T]],
+    max_retries: int = 8,
+    base_delay_sec: float = 0.005,
+) -> T:
+    """Execute a transaction callable with bounded retries on PostgreSQL deadlock (40P01)."""
+    for attempt in range(max_retries):
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    return await fn(conn)
+        except asyncpg.exceptions.DeadlockDetectedError:
+            if attempt >= max_retries - 1:
+                raise
+            await asyncio.sleep(base_delay_sec * (attempt + 1))
+    raise RuntimeError("Unreachable deadlock retry state")
 
 
 async def init_db_pool() -> asyncpg.Pool:

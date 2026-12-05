@@ -6,12 +6,15 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import random
+import time
 from typing import Any, Optional
 from uuid import UUID, uuid4
 
 import asyncpg
 
 from app.config import settings
+from app.db import run_tx_with_deadlock_retry
 from app.idempotency import complete_idempotency
 from app.inventory import (
     InsufficientNodeStockError,
@@ -127,7 +130,13 @@ async def create_reservation(
                         req.customer_lon,
                         expires_at,
                     )
-                    await reserve_sharded_plan(conn, reservation_id, plan, shard_counts=shard_counts)
+                    await reserve_sharded_plan(
+                        conn,
+                        reservation_id,
+                        plan,
+                        shard_counts=shard_counts,
+                        allow_blocking_fallback=(attempt == settings.max_reserve_retries - 1),
+                    )
 
                     # Aggregate lines by (sku_id, node_id) for clean response
                     grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -161,7 +170,7 @@ async def create_reservation(
                         }
                         await complete_idempotency(conn, idem_key, method, path, 409, err_body)
                         return 409, err_body
-            await asyncio.sleep(0.005 * (attempt + 1))
+            await asyncio.sleep(random.uniform(0.005, 0.02) * (attempt + 1))
 
     return 409, {"error": "OUT_OF_STOCK", "message": "Unable to reserve stock"}
 
@@ -174,41 +183,44 @@ async def release_reservation(
     path: str,
 ) -> tuple[int, dict[str, Any]]:
     """Explicitly release an ACTIVE reservation back to available stock."""
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            res = await conn.fetchrow(
-                "SELECT id, status FROM reservations WHERE id = $1 FOR UPDATE",
-                reservation_id,
-            )
-            if res is None:
-                body = {"error": "RESERVATION_NOT_FOUND"}
-                await complete_idempotency(conn, idem_key, method, path, 404, body)
-                return 404, body
+    async def _do_release(conn: asyncpg.Connection) -> tuple[int, dict[str, Any]]:
+        res = await conn.fetchrow(
+            "SELECT id, status FROM reservations WHERE id = $1 FOR UPDATE",
+            reservation_id,
+        )
+        if res is None:
+            body = {"error": "RESERVATION_NOT_FOUND"}
+            await complete_idempotency(conn, idem_key, method, path, 404, body)
+            return 404, body
 
-            if res["status"] != "ACTIVE":
-                body = {
-                    "error": "RESERVATION_NOT_ACTIVE",
-                    "status": res["status"],
-                }
-                await complete_idempotency(conn, idem_key, method, path, 409, body)
-                return 409, body
-
-            released = await release_reservation_shards(conn, reservation_id)
-            await conn.execute(
-                """
-                UPDATE reservations
-                SET status = 'RELEASED', updated_at = NOW()
-                WHERE id = $1
-                """,
-                reservation_id,
-            )
+        if res["status"] != "ACTIVE":
             body = {
-                "reservation_id": str(reservation_id),
-                "status": "RELEASED",
-                "released_units": released,
+                "error": "RESERVATION_NOT_ACTIVE",
+                "status": res["status"],
             }
-            await complete_idempotency(conn, idem_key, method, path, 200, body)
-            return 200, body
+            await complete_idempotency(conn, idem_key, method, path, 409, body)
+            return 409, body
+
+        released = await release_reservation_shards(conn, reservation_id)
+        await conn.execute(
+            """
+            UPDATE reservations
+            SET status = 'RELEASED', updated_at = NOW()
+            WHERE id = $1
+            """,
+            reservation_id,
+        )
+        body = {
+            "reservation_id": str(reservation_id),
+            "status": "RELEASED",
+            "released_units": released,
+        }
+        await complete_idempotency(conn, idem_key, method, path, 200, body)
+        return 200, body
+
+    return await run_tx_with_deadlock_retry(
+        pool, _do_release, max_retries=settings.max_reserve_retries
+    )
 
 
 async def _compensate_order(
@@ -438,7 +450,13 @@ async def execute_checkout(
                             path,
                             order_id,
                         )
-                        await reserve_sharded_plan(conn, reservation_id, plan, shard_counts=shard_counts)
+                        await reserve_sharded_plan(
+                        conn,
+                        reservation_id,
+                        plan,
+                        shard_counts=shard_counts,
+                        allow_blocking_fallback=(attempt == settings.max_reserve_retries - 1),
+                    )
                         reserved_ok = True
                         break
             except (InsufficientNodeStockError, asyncpg.exceptions.DeadlockDetectedError):
@@ -451,70 +469,128 @@ async def execute_checkout(
                             }
                             await complete_idempotency(conn, idem_key, method, path, 409, body)
                             return 409, body
-                await asyncio.sleep(0.005 * (attempt + 1))
+                await asyncio.sleep(random.uniform(0.005, 0.02) * (attempt + 1))
         if not reserved_ok:
             return 409, {"error": "OUT_OF_STOCK"}
 
     assert reservation_id is not None
+    tx1_done = time.monotonic()
 
     if chaos_pause_before_payment_ms > 0 and os.getenv("CHAOS_HOOKS_ENABLED", "false").lower() == "true":
         await asyncio.sleep(min(chaos_pause_before_payment_ms, 10000) / 1000.0)
+
+    # Fence against stale lease if this worker stalled near/past saga_lease_seconds before payment.
+    if (chaos_pause_before_payment_ms > 0) or (
+        (time.monotonic() - tx1_done) >= settings.saga_lease_seconds * 0.8
+    ):
+        lease_wait_deadline = time.monotonic() + float(settings.saga_lease_seconds) + 2.0
+        while True:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    order_row = await conn.fetchrow(
+                        "SELECT id, status, lease_owner FROM orders WHERE id = $1 FOR UPDATE",
+                        order_id,
+                    )
+                    if order_row is None:
+                        raise RuntimeError(f"Order {order_id} missing before payment")
+                    if order_row["status"] != "PAYMENT_PENDING":
+                        return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
+                    if order_row["lease_owner"] == settings.replica_id:
+                        await conn.execute(
+                            """
+                            UPDATE orders
+                            SET lease_owner = $2,
+                                lease_expires_at = NOW() + make_interval(secs => $3),
+                                updated_at = NOW()
+                            WHERE id = $1
+                            """,
+                            order_id,
+                            settings.replica_id,
+                            float(settings.saga_lease_seconds),
+                        )
+                        break
+            if time.monotonic() >= lease_wait_deadline:
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
+            await asyncio.sleep(0.1)
 
     # --- STEP 2: Charge External Payment Service (NO DB locks held!) ---
     pay_res = await charge_payment(payment_key, str(order_id), req.amount_cents, req.card_token)
 
     if pay_res.state == "DECLINED":
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("SELECT id FROM orders WHERE id = $1 FOR UPDATE", order_id)
+        async def _do_decline(conn: asyncpg.Connection) -> Optional[tuple[int, dict[str, Any]]]:
+            order_row = await conn.fetchrow(
+                "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE",
+                order_id,
+            )
+            if order_row["status"] in ("PAYMENT_PENDING", "PAYMENT_UNKNOWN"):
                 await _compensate_order(
                     conn, order_id, reservation_id, "PAYMENT_DECLINED", pay_res.error
                 )
-                body = await build_order_payload(conn, order_id)
-                body["error"] = "PAYMENT_DECLINED"
-                await complete_idempotency(conn, idem_key, method, path, 402, body, order_id)
-                return 402, body
+                return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
+            if order_row["status"] != "PAYMENT_SUCCEEDED":
+                return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
+            return None
 
-    if pay_res.state == "UNKNOWN":
+        decline_outcome = await run_tx_with_deadlock_retry(
+            pool, _do_decline, max_retries=settings.max_reserve_retries
+        )
+        if decline_outcome is not None:
+            return decline_outcome
+
+    elif pay_res.state == "UNKNOWN":
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute("SELECT id FROM orders WHERE id = $1 FOR UPDATE", order_id)
-                await conn.execute(
-                    """
-                    UPDATE orders
-                    SET status = 'PAYMENT_UNKNOWN',
-                        payment_error = $2,
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        next_reconcile_at = NOW() + INTERVAL '1 second',
-                        updated_at = NOW()
-                    WHERE id = $1
-                    """,
+                order_row = await conn.fetchrow(
+                    "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE",
                     order_id,
-                    pay_res.error,
                 )
-                body = await build_order_payload(conn, order_id)
-                await complete_idempotency(conn, idem_key, method, path, 202, body, order_id)
-                return 202, body
+                if order_row["status"] == "PAYMENT_PENDING":
+                    await conn.execute(
+                        """
+                        UPDATE orders
+                        SET status = 'PAYMENT_UNKNOWN',
+                            payment_error = $2,
+                            lease_owner = NULL,
+                            lease_expires_at = NULL,
+                            next_reconcile_at = NOW() + INTERVAL '1 second',
+                            updated_at = NOW()
+                        WHERE id = $1
+                        """,
+                        order_id,
+                        pay_res.error,
+                    )
+                    return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
+                if order_row["status"] != "PAYMENT_SUCCEEDED":
+                    return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
 
-    # --- STEP 2.5: Persist PAYMENT_SUCCEEDED before Step 3 Allocation ---
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute(
-                """
-                UPDATE orders
-                SET status = 'PAYMENT_SUCCEEDED',
-                    payment_tx_id = $2,
-                    lease_owner = $3,
-                    lease_expires_at = NOW() + make_interval(secs => $4),
-                    updated_at = NOW()
-                WHERE id = $1
-                """,
-                order_id,
-                pay_res.tx_id,
-                settings.replica_id,
-                float(settings.saga_lease_seconds),
-            )
+    else:
+        # --- STEP 2.5: Persist PAYMENT_SUCCEEDED before Step 3 Allocation ---
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                order_row = await conn.fetchrow(
+                    "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE",
+                    order_id,
+                )
+                if order_row["status"] in ("PAYMENT_PENDING", "PAYMENT_UNKNOWN"):
+                    await conn.execute(
+                        """
+                        UPDATE orders
+                        SET status = 'PAYMENT_SUCCEEDED',
+                            payment_tx_id = $2,
+                            lease_owner = $3,
+                            lease_expires_at = NOW() + make_interval(secs => $4),
+                            updated_at = NOW()
+                        WHERE id = $1
+                        """,
+                        order_id,
+                        pay_res.tx_id,
+                        settings.replica_id,
+                        float(settings.saga_lease_seconds),
+                    )
+                elif order_row["status"] != "PAYMENT_SUCCEEDED":
+                    return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
 
     # Optional chaos test pause (only active when CHAOS_HOOKS_ENABLED=true) to allow
     # deterministic SIGKILL right between PAYMENT_SUCCEEDED and Step 3 Allocation.
@@ -522,20 +598,48 @@ async def execute_checkout(
         await asyncio.sleep(min(chaos_pause_after_payment_ms, 10000) / 1000.0)
 
     # --- STEP 3: Allocate Fulfilment Nodes & Confirm Order ---
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            order_row = await conn.fetchrow(
-                "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE",
-                order_id,
+    async def _do_step3(conn: asyncpg.Connection) -> tuple[int, dict[str, Any]]:
+        order_row = await conn.fetchrow(
+            "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE",
+            order_id,
+        )
+        if order_row["status"] == "PAYMENT_SUCCEEDED":
+            await finalize_allocation_and_confirm(
+                conn, order_id, reservation_id, demand, customer_lat, customer_lon
             )
-            if order_row["status"] == "PAYMENT_SUCCEEDED":
-                await finalize_allocation_and_confirm(
-                    conn, order_id, reservation_id, demand, customer_lat, customer_lon
-                )
-            body = await build_order_payload(conn, order_id)
-            status_code = 201 if body["status"] == "CONFIRMED" else 402
-            await complete_idempotency(conn, idem_key, method, path, status_code, body, order_id)
-            return status_code, body
+        return await _return_existing_order_outcome(conn, order_id, idem_key, method, path)
+
+    return await run_tx_with_deadlock_retry(
+        pool, _do_step3, max_retries=settings.max_reserve_retries
+    )
+
+
+def _http_status_for_order(body: dict[str, Any]) -> int:
+    """Map canonical order status to terminal HTTP status code."""
+    st = body["status"]
+    if st == "CONFIRMED":
+        return 201
+    if st == "PAYMENT_DECLINED":
+        body.setdefault("error", st)
+        return 402
+    if st == "FAILED":
+        body.setdefault("error", st)
+        return 503
+    return 202
+
+
+async def _return_existing_order_outcome(
+    conn: asyncpg.Connection,
+    order_id: UUID,
+    idem_key: str,
+    method: str,
+    path: str,
+) -> tuple[int, dict[str, Any]]:
+    """Build current order payload, finalize idempotency if pending, and return status + body."""
+    body = await build_order_payload(conn, order_id)
+    code = _http_status_for_order(body)
+    await complete_idempotency(conn, idem_key, method, path, code, body, order_id)
+    return code, body
 
 
 async def finish_idempotency_if_pending(conn: asyncpg.Connection, order: asyncpg.Record) -> None:
@@ -543,17 +647,7 @@ async def finish_idempotency_if_pending(conn: asyncpg.Connection, order: asyncpg
     if not order["idempotency_key"] or not order["idempotency_method"] or not order["idempotency_path"]:
         return
     body = await build_order_payload(conn, order["id"])
-    st = body["status"]
-    if st == "CONFIRMED":
-        code = 201
-    elif st == "PAYMENT_DECLINED":
-        code = 402
-        body["error"] = st
-    elif st == "FAILED":
-        code = 503
-        body["error"] = st
-    else:
-        code = 202
+    code = _http_status_for_order(body)
     await complete_idempotency(
         conn,
         order["idempotency_key"],

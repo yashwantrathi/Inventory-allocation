@@ -1,0 +1,7 @@
+ shard_rows | total_sold | total_reserved | total_available | total_initial_sellable | conservation_ok | no_negatives | bad_shard_rows | safety_breach_count 
+
+------------+------------+----------------+-----------------+------------------------+-----------------+--------------+----------------+---------------------
+
+         64 |         80 |              0 |               0 |                     80 | t               | t            |              0 |                   0
+
+(1 row)

@@ -3,5 +3,7 @@ __pycache__/
 .git/
 .pytest_cache/
 harness_results/
+evidence/
+.venv/
 *.md
 tests/

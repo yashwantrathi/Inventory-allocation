@@ -50,11 +50,23 @@ Every API replica is **stateless** and hosts identical async background loops co
 
 - **Strict Serializability per inventory shard in PostgreSQL**: We chose PostgreSQL ACID row locks over Redis-only counters to avoid cache-DB dual-write divergence and split-brain during `kill -9`.
 - **No global table lock**: Locks apply only to the selected `(sku_id, node_id, shard_id)` rows.
-- **Deadlock freedom**: Lock hierarchy is strictly `orders -> reservations -> inventory_shards`, and all shard acquisitions (`reserve`, `release`, `confirm`, and Step 3 rebalance pre-locking of `old_pairs | new_pairs`) sort targets in canonical `(sku_id, node_id, shard_id)` ascending order. In Step 3, explanation metadata is built before acquiring shard row locks to minimize lock duration.
+- **Deadlock freedom**: Lock hierarchy is strictly `orders -> reservations -> inventory_shards`, and all shard acquisitions (`reserve`, `release`, `confirm`, and Step 3 rebalance pre-locking of `old_pairs | new_pairs`) sort targets in canonical codepoint (`COLLATE "C"`) `(sku_id, node_id, shard_id)` ascending order. In Step 3, explanation metadata is built before acquiring shard row locks to minimize lock duration, and `run_tx_with_deadlock_retry` provides bounded retry protection against PostgreSQL `40P01` tuple-queue races.
+
+### Lock Acquisition Hierarchy
+
+```mermaid
+flowchart TD
+    L1["1. orders row lock (SELECT ... FOR UPDATE)\nSaga state transitions, compensation, Step 3 finalize"] --> L2["2. reservations row lock (SELECT ... FOR UPDATE / SKIP LOCKED)\nCheckout lock, release, expiry reaper, compensate, confirm"]
+    L2 --> L3["3. inventory_shards row locks\nStrictly canonical ascending (sku_id, node_id, shard_id)"]
+    L3 --> L3A["Fast Path: single random shard UPDATE\nWHERE available >= qty (sorted by sku_id, node_id)"]
+    L3 --> L3B["Fallback / Release / Confirm:\nSELECT ... ORDER BY shard_id ASC FOR UPDATE"]
+    L3 --> L3C["Step 3 SAVEPOINT Rebalance:\nPre-lock sorted(old_pairs | new_pairs) x shard_id ASC"]
+```
 - **Hot-SKU Sharded Fast Path + Deterministic Split Fallback**:
   1. Fast path probes a pseudo-random shard $s \in [0, K-1]$ with a single atomic `UPDATE ... WHERE available >= qty`.
-  2. If that single shard has `< qty`, fallback locks all shards of `(sku_id, node_id)` in ascending `shard_id` order (`FOR UPDATE`) and deducts across shards if `SUM(available) >= qty`.
-  3. If a concurrent buyer exhausted the planned node between planning and commit, the allocator re-plans against fresh availability (up to 5 retries) before returning `409 OUT_OF_STOCK`.
+  2. Fast path 2 (when $K > 1$) atomically claims any unlocked shard with `available >= qty` via `FOR UPDATE SKIP LOCKED` (`LIMIT 1`), avoiding lock convoys on depleted shards.
+  3. If no single unlocked shard has `>= qty`, fallback locks positive-stock shards of `(sku_id, node_id)` (`available > 0`) in ascending `shard_id` order (`FOR UPDATE`) and deducts across shards if `SUM(available) >= qty`.
+  4. If a concurrent buyer exhausted the planned node between planning and commit, the allocator re-plans against fresh availability (up to 5 retries) before returning `409 OUT_OF_STOCK`.
 - **Idempotency with In-Flight Coalescing**:
   - Every write endpoint (`POST /reservations`, `DELETE /reservations/{id}`, `POST /checkout`) requires `Idempotency-Key`.
   - First writer inserts `(key, IN_PROGRESS, lease_expires_at)`. Concurrent duplicates check `request_hash` (`422` on mismatch), then poll every `40 ms` up to `25 s` until `COMPLETED` (or reclaim the row if `lease_expires_at` expires with `order_id IS NULL`).
@@ -65,7 +77,7 @@ Every API replica is **stateless** and hosts identical async background loops co
 ## 5. Checkout Saga, Payment "Unknown", & Crash Recovery
 
 1. **Step 1 — Reserve / Confirm Hold (DB Tx 1)**: Atomically reserve (or transition `ACTIVE -> CHECKOUT_IN_PROGRESS`) and persist `orders` in `PAYMENT_PENDING` with `payment_idempotency_key`, `lease_owner`, and `lease_expires_at`. **No DB locks are held during the payment HTTP call.**
-2. **Step 2 — External Payment Call**: Calls `POST /charges` with `payment_idempotency_key`.
+2. **Step 2 — External Payment Call**: Calls `POST /charges` with `payment_idempotency_key`. Every post-payment transition locks `orders FOR UPDATE` and checks current `status` so a stalled replica cannot overwrite a recovery decision (`CONFIRMED`/`FAILED`/`PAYMENT_DECLINED`).
    - `CHARGED` -> DB Tx 2 transitions to `PAYMENT_SUCCEEDED` -> Step 3.
    - `DECLINED` -> DB Tx 2b runs idempotent compensation (`reserved -> available` on exact shards), sets `PAYMENT_DECLINED` (`402`).
    - Timeout / 5xx -> DB Tx 2c sets `PAYMENT_UNKNOWN` (`202 Accepted`), keeping stock `reserved` and scheduling async reconciliation.
@@ -73,10 +85,76 @@ Every API replica is **stateless** and hosts identical async background loops co
    - Re-evaluates the set-cover optimizer against `current_available + order_reserved` when split across $>1$ node. If a strictly better plan exists, atomically swaps inside a `SAVEPOINT` (updating `reservation_lines` too) after pre-locking all involved pairs canonically; otherwise converts the guaranteed `reserved` shards to `sold`, records `allocations` + `allocation_explanation`, and sets `CONFIRMED` (`201 Created`).
 4. **Background Workers (running on all replicas via `FOR UPDATE SKIP LOCKED`)**:
    - **Expiry Reaper** (every 1 s): expires `ACTIVE` reservations where `expires_at <= NOW()`, restoring `reserved -> available` without any API call.
-   - **Payment Reconciler** (every 1 s): polls `GET /charges/{payment_idempotency_key}` with bounded backoff for `PAYMENT_UNKNOWN` orders; confirms on `CHARGED`, compensates `PAYMENT_DECLINED` on explicit `DECLINED`/`NOT_CHARGED`, and retains holds across transient `PENDING`/`UNREACHABLE` responses until definitive outcome (or `FAILED` after exhausting `max_reconcile_attempts=30`).
+   - **Payment Reconciler** (every 1 s): polls `GET /charges/{payment_idempotency_key}` with bounded backoff for `PAYMENT_UNKNOWN` orders; confirms on `CHARGED`, compensates `PAYMENT_DECLINED` on explicit `DECLINED`/`NOT_CHARGED`, compensates `FAILED` on `404 NOT_FOUND`, and retains `PAYMENT_UNKNOWN` across `PENDING`/`UNREACHABLE` responses. If `reconcile_attempts >= max_reconcile_attempts` (`30`) and payment status remains unverified (`PENDING`/`UNREACHABLE`), the reconciler **never claims failure or releases stock unverified**—it flags `unverified_manual_review:*` and slows polling to every `60 s` while retaining the `reserved` hold until the gateway recovers or an operator intervenes.
    - **Crash Recovery** (every 1 s): claims `PAYMENT_PENDING` / `PAYMENT_SUCCEEDED` sagas with `lease_expires_at < NOW()`:
      - `PAYMENT_SUCCEEDED` -> completes Step 3 (`CONFIRMED`) and resolves `idempotency_keys`.
      - `PAYMENT_PENDING` -> queries `GET /charges/{payment_idempotency_key}`: `CHARGED` completes Step 3 (`CONFIRMED`); explicit `DECLINED`/`NOT_CHARGED` compensates as `PAYMENT_DECLINED`; `404 NOT_FOUND` (crashed before gateway received charge) compensates as `FAILED`; `PENDING`/`UNREACHABLE` transitions to `PAYMENT_UNKNOWN` keeping stock `reserved` (never treating an unreachable gateway as a decline).
+
+### Saga State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PAYMENT_PENDING: "Step 1 Tx1: reserve or lock ACTIVE hold + lease"
+    PAYMENT_PENDING --> PAYMENT_SUCCEEDED: "CHARGED (Step 2 / Recovery)"
+    PAYMENT_PENDING --> PAYMENT_DECLINED: "DECLINED / NOT_CHARGED -> release stock (402)"
+    PAYMENT_PENDING --> FAILED: "Lease expired + gateway 404 -> release stock (503)"
+    PAYMENT_PENDING --> PAYMENT_UNKNOWN: "Timeout / 5xx / PENDING / UNREACHABLE -> keep stock held (202)"
+    PAYMENT_UNKNOWN --> PAYMENT_SUCCEEDED: "Reconcile CHARGED"
+    PAYMENT_UNKNOWN --> PAYMENT_DECLINED: "Reconcile DECLINED / NOT_CHARGED -> release stock"
+    PAYMENT_UNKNOWN --> FAILED: "Reconcile 404 NOT_FOUND -> release stock"
+    PAYMENT_UNKNOWN --> PAYMENT_UNKNOWN: "PENDING / UNREACHABLE -> backoff; >=30 attempts: unverified_manual_review + 60s slow-poll"
+    PAYMENT_SUCCEEDED --> CONFIRMED: "Step 3 Tx3 / Recovery: reserved -> sold (201)"
+    CONFIRMED --> [*]
+    PAYMENT_DECLINED --> [*]
+    FAILED --> [*]
+```
+
+### Checkout, Crash Recovery, & Idempotency Coalescing Sequence
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant LB as Nginx LB
+    participant A1 as API Replica 1
+    participant PG as PostgreSQL 16
+    participant PAY as Payment Gateway
+    participant A2 as API Replica 2
+
+    C->>LB: POST /checkout (Idempotency-Key: K)
+    LB->>A1: Forward request
+    A1->>PG: Tx1: INSERT idempotency(IN_PROGRESS), reserve shards, INSERT order(PAYMENT_PENDING, lease=5s)
+    PG-->>A1: Committed (no DB locks held now)
+
+    par Concurrent duplicate retry
+        C->>LB: POST /checkout (Idempotency-Key: K)
+        LB->>A2: Forward duplicate
+        A2->>PG: Poll idempotency_keys every 40ms
+    and External payment attempt
+        A1->>PAY: POST /charges (payment_key)
+    end
+
+    alt Happy path (CHARGED)
+        PAY-->>A1: 200 CHARGED
+        A1->>PG: Tx2.5: UPDATE order -> PAYMENT_SUCCEEDED (if PAYMENT_PENDING)
+        A1->>PG: Tx3: reserved -> sold, order -> CONFIRMED, idempotency -> COMPLETED (201)
+        A1-->>LB: 201 CONFIRMED
+        A2->>PG: Read COMPLETED (201)
+        A2-->>LB: 201 CONFIRMED (identical payload)
+    else Timeout / 5xx (PAYMENT_UNKNOWN)
+        PAY-->>A1: Timeout (>1.5s) / 5xx
+        A1->>PG: Tx2c: order -> PAYMENT_UNKNOWN, idempotency -> COMPLETED (202), keep reserved
+        A1-->>LB: 202 PAYMENT_UNKNOWN
+        A2->>PG: Reconciler polls GET /charges/payment_key -> CHARGED / NOT_CHARGED
+        A2->>PG: Confirm (reserved -> sold) or Compensate (reserved -> available)
+    else Replica 1 SIGKILL mid-saga
+        Note over A1: SIGKILL before Step 3 completes
+        Note over LB,A2: Nginx retries socket error or A2 polls idempotency_keys
+        A2->>PG: Crash Recovery claims expired lease (FOR UPDATE SKIP LOCKED)
+        A2->>PAY: GET /charges/payment_key (if PAYMENT_PENDING)
+        A2->>PG: Finalize CONFIRMED / FAILED / PAYMENT_DECLINED / PAYMENT_UNKNOWN + COMPLETED idempotency
+        A2-->>LB: Exact terminal response returned to waiting client
+    end
+```
 
 ---
 
@@ -87,7 +165,7 @@ Every API replica is **stateless** and hosts identical async background loops co
   1. **Single-node fast path** ($O(N \cdot m)$): selects minimum-distance node covering all $m$ cart SKUs when one exists.
   2. **Sound dominance pruning**: node $A$ prunes node $B$ only when $d_A \le d_B$ and $A$ alone satisfies full `demand[s]` for every SKU $s$ stocked at $B$ (so multi-node quantity splits are never pruned).
   3. **Warm-start upper bound**: computed from nearest-line greedy and max-coverage greedy.
-  4. **Branch-and-Bound search**: branches on the Minimum-Remaining-Values (MRV) SKU, prunes via count and quantity lower bounds, and enforces a strict budget of **`5,000` visited search nodes / `20 ms` CPU time** (`BOUNDED_BEST` fallback to best incumbent if hit). Worst-case time per call is strictly $O(1)$ bounded (`<= 20 ms`); observed p95 across 200 multi-SKU carts is `0.289 ms`.
+  4. **Branch-and-Bound search**: branches on the Minimum-Remaining-Values (MRV) SKU, prunes via count and quantity lower bounds, and enforces a strict budget of **`5,000` visited search nodes / `20 ms` CPU time** (`BOUNDED_BEST` fallback to best incumbent if hit). Worst-case time per call is strictly $O(1)$ bounded (`<= 20 ms`); observed p95 across 200 multi-SKU carts is `0.297 ms`.
 
 ---
 
@@ -103,6 +181,7 @@ Every API replica is **stateless** and hosts identical async background loops co
 
 **Deliberate Scope Cuts & Remaining Risks**:
 - **Single PostgreSQL primary**: Eliminates distributed 2PC overhead and ensures strict linearizability, at the cost of Postgres being a SPOF without streaming HA (Patroni/Multi-AZ).
+- **Unverified `PAYMENT_UNKNOWN` hold retention**: After `max_reconcile_attempts=30`, unverified `PENDING`/`UNREACHABLE` orders intentionally remain in `PAYMENT_UNKNOWN` (retaining `reserved` stock and polling every `60 s`) rather than releasing stock and risking overselling a charged order. *Risk*: if the payment gateway stays permanently dark past 6 minutes, those `PAYMENT_UNKNOWN` holds remain `reserved` until the gateway recovers or an operator resolves them.
 - **Static `shard_count` per SKU/node at seed time**: Avoids online shard splitting complexity; an unexpected viral SKU keeps `K=4` until re-seeded.
 - **Per-order sequential optimization**: Trades cross-order wave batching for sub-millisecond checkout latency.
 - **Polling workers (`1 s` / `40 ms`)**: Simpler multi-replica coordination via Postgres row locks instead of Kafka/LISTEN-NOTIFY, trading up to ~1 s worker latency.

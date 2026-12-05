@@ -1,0 +1,55 @@
+Test 1: Checkout on expired reservation returns 409 RESERVATION_EXPIRED and never charges...
+
+  PASS Test 1
+
+Test 2: Expiry vs checkout/delete race cannot double-release stock...
+
+  PASS Test 2
+
+Test 3: Reservation expiry completes automatically across replica container restarts...
+
+  PASS Test 3
+
+Test 4 & 5: Repeated reconciliation and repeated saga compensation are idempotent...
+
+  PASS Test 4 & 5
+
+Test 6: SIGKILL during PAYMENT_PENDING before gateway call recovers to FAILED with 0 charges...
+
+  PASS Test 6
+
+Test 7a: SIGKILL during PAYMENT_PENDING after gateway charge -> CONFIRMED without double charge...
+
+  PASS Test 7a
+
+Test 7b: SIGKILL during PAYMENT_PENDING with unreachable gateway (503) -> stays PAYMENT_UNKNOWN, then recovers...
+
+  PASS Test 7b
+
+Test 8, 9, 10: Payload mismatch (422), missing key (400), and persistence after restart...
+
+  PASS Test 8, 9, 10
+
+Test 11: Unverified PAYMENT_UNKNOWN past max_reconcile_attempts never claims FAILED or releases stock...
+
+  PASS Test 11
+
+Test 12: Multi-shard split fallback fulfills qty > single shard capacity without false OUT_OF_STOCK...
+
+  PASS Test 12
+
+Test 13: Concurrent in-flight Idempotency-Key waiter on api-2 succeeds across api-1 SIGKILL...
+
+  PASS Test 13
+
+Test 14: Stale saga lease wakeup after recovery never charges or returns HTTP 500...
+
+  PASS Test 14
+
+Test 15: High-concurrency multi-SKU hot-shard stress (COLLATE C vs ASCII, zero 500/convoy)...
+
+  PASS Test 15 ({201: 40, 409: 120})
+
+
+
+ALL ADVERSARIAL TESTS (Tests 1-15) PASSED in 76.05s

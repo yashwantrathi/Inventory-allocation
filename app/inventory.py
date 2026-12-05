@@ -11,6 +11,7 @@ import asyncpg
 
 from app.config import settings
 from app.optimizer import (
+    AllocationAssignment,
     AllocationPlan,
     NodeCandidate,
     haversine_km,
@@ -98,13 +99,28 @@ async def reserve_sharded_plan(
     reservation_id: UUID,
     plan: AllocationPlan,
     shard_counts: dict[tuple[str, str], int] | None = None,
+    allow_blocking_fallback: bool = True,
 ) -> list[tuple[str, str, int, int, float]]:
     """
     Atomically move available -> reserved across sharded counters in canonical order.
     Returns list of (sku_id, node_id, shard_id, qty, distance_km).
     """
-    # Sort strictly by (sku_id, node_id) so multi-SKU updates never deadlock.
-    ordered = sorted(plan.assignments, key=lambda a: (a.sku_id, a.node_id))
+    # Collapse any duplicate (sku_id, node_id) entries defensively and sort strictly
+    # by (sku_id, node_id) in Python codepoint order (matching Postgres COLLATE "C").
+    merged_assignments: dict[tuple[str, str], AllocationAssignment] = {}
+    for a in plan.assignments:
+        key = (a.sku_id, a.node_id)
+        if key not in merged_assignments:
+            merged_assignments[key] = a
+        else:
+            prev = merged_assignments[key]
+            merged_assignments[key] = AllocationAssignment(
+                sku_id=prev.sku_id,
+                node_id=prev.node_id,
+                qty=prev.qty + a.qty,
+                distance_km=prev.distance_km,
+            )
+    ordered = sorted(merged_assignments.values(), key=lambda a: (a.sku_id, a.node_id))
 
     if shard_counts is None:
         pairs_sku = [a.sku_id for a in ordered]
@@ -152,22 +168,87 @@ async def reserve_sharded_plan(
             reserved_shards.append((a.sku_id, a.node_id, int(row["shard_id"]), a.qty, a.distance_km))
             picked = True
 
+        if not picked and k > 1:
+            # Fast path 2: atomically claim any unlocked shard with sufficient stock.
+            # Avoids queueing behind another writer or depleted shards on hot SKUs.
+            row = await conn.fetchrow(
+                """
+                WITH candidate AS (
+                    SELECT shard_id
+                    FROM inventory_shards
+                    WHERE sku_id = $1
+                      AND node_id = $2
+                      AND available >= $3
+                    ORDER BY shard_id ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE inventory_shards s
+                SET available = s.available - $3,
+                    reserved  = s.reserved + $3
+                FROM candidate
+                WHERE s.sku_id = $1
+                  AND s.node_id = $2
+                  AND s.shard_id = candidate.shard_id
+                  AND s.available >= $3
+                RETURNING s.shard_id
+                """,
+                a.sku_id,
+                a.node_id,
+                a.qty,
+            )
+            if row is not None:
+                reserved_shards.append((a.sku_id, a.node_id, int(row["shard_id"]), a.qty, a.distance_km))
+                picked = True
+
         if not picked:
-            # Multi-shard fallback in strictly ascending shard_id order.
+            # Non-blocking multi-shard split first via SKIP LOCKED to avoid lock convoys/deadlocks.
             shards = await conn.fetch(
                 """
                 SELECT shard_id, available
                 FROM inventory_shards
-                WHERE sku_id = $1 AND node_id = $2
+                WHERE sku_id = $1 AND node_id = $2 AND available > 0
                 ORDER BY shard_id ASC
-                FOR UPDATE
+                FOR UPDATE SKIP LOCKED
                 """,
                 a.sku_id,
                 a.node_id,
             )
             total_avail = sum(int(s["available"]) for s in shards)
             if total_avail < a.qty:
-                raise InsufficientNodeStockError(f"{a.sku_id}@{a.node_id} short ({total_avail} < {a.qty})")
+                if not allow_blocking_fallback:
+                    raise InsufficientNodeStockError(
+                        f"{a.sku_id}@{a.node_id} unlocked short ({total_avail} < {a.qty})"
+                    )
+                committed_avail = await conn.fetchval(
+                    """
+                    SELECT COALESCE(SUM(available), 0)::INT
+                    FROM inventory_shards
+                    WHERE sku_id = $1 AND node_id = $2
+                    """,
+                    a.sku_id,
+                    a.node_id,
+                )
+                if int(committed_avail) < a.qty:
+                    raise InsufficientNodeStockError(
+                        f"{a.sku_id}@{a.node_id} short ({committed_avail} < {a.qty})"
+                    )
+                shards = await conn.fetch(
+                    """
+                    SELECT shard_id, available
+                    FROM inventory_shards
+                    WHERE sku_id = $1 AND node_id = $2 AND available > 0
+                    ORDER BY shard_id ASC
+                    FOR UPDATE
+                    """,
+                    a.sku_id,
+                    a.node_id,
+                )
+                total_avail = sum(int(s["available"]) for s in shards)
+                if total_avail < a.qty:
+                    raise InsufficientNodeStockError(
+                        f"{a.sku_id}@{a.node_id} short ({total_avail} < {a.qty})"
+                    )
 
             need = a.qty
             for s in shards:
@@ -213,7 +294,7 @@ async def release_reservation_shards(
         SELECT sku_id, node_id, shard_id, qty
         FROM reservation_lines
         WHERE reservation_id = $1
-        ORDER BY sku_id ASC, node_id ASC, shard_id ASC
+        ORDER BY sku_id COLLATE "C" ASC, node_id COLLATE "C" ASC, shard_id ASC
         """,
         reservation_id,
     )
@@ -255,6 +336,10 @@ async def finalize_allocation_and_confirm(
     )
     if res_row is None:
         raise RuntimeError(f"Reservation {reservation_id} missing during allocation")
+    if res_row["status"] != "CHECKOUT_IN_PROGRESS":
+        raise RuntimeError(
+            f"Reservation {reservation_id} cannot be allocated from status {res_row['status']}"
+        )
 
     lines = await conn.fetch(
         """
@@ -262,7 +347,7 @@ async def finalize_allocation_and_confirm(
         FROM reservation_lines rl
         JOIN nodes n ON n.node_id = rl.node_id
         WHERE rl.reservation_id = $1
-        ORDER BY rl.sku_id ASC, rl.node_id ASC, rl.shard_id ASC
+        ORDER BY rl.sku_id COLLATE "C" ASC, rl.node_id COLLATE "C" ASC, rl.shard_id ASC
         """,
         reservation_id,
     )
@@ -420,7 +505,7 @@ async def finalize_allocation_and_confirm(
                 await sp.commit()
                 rebalanced = True
                 final_explanation = better_plan.explanation
-            except InsufficientNodeStockError:
+            except (InsufficientNodeStockError, asyncpg.exceptions.DeadlockDetectedError):
                 await sp.rollback()
                 alloc_rows.clear()
 

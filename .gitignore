@@ -10,3 +10,4 @@ venv/
 Thumbs.db
 harness_results/
 *.log
+!evidence/*.log

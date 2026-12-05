@@ -173,6 +173,15 @@ async def run_dod(
 
     if kill_replica_mid_run and api1_cid:
         _run(["docker", "compose", "start", "api-1"])
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.0)) as hc:
+            for _ in range(30):
+                try:
+                    async with hc.get("http://127.0.0.1:8001/health") as hr:
+                        if hr.status == 200:
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.4)
 
     latencies_ms.sort()
     summary = {

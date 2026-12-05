@@ -134,6 +134,7 @@ async def seed_inventory(req: SeedRequest) -> dict[str, Any]:
                     """,
                     shard_rows,
                 )
+            await conn.execute("ANALYZE nodes; ANALYZE inventory_nodes; ANALYZE inventory_shards;")
 
     return {
         "status": "seeded",

@@ -7,6 +7,7 @@ import pytest
 
 from app.idempotency import compute_request_hash
 from app.models import CheckoutRequest
+from app.saga import _http_status_for_order
 
 
 def test_checkout_request_mutual_exclusivity():
@@ -88,3 +89,14 @@ def test_shard_conservation_randomized_simulation():
             assert s["res"] >= 0
             assert s["sold"] >= 0
             assert s["avail"] + s["res"] + s["sold"] == s["init"]
+
+
+def test_http_status_mapping_for_terminal_and_unknown_orders():
+    assert _http_status_for_order({"status": "CONFIRMED"}) == 201
+    b_dec = {"status": "PAYMENT_DECLINED"}
+    assert _http_status_for_order(b_dec) == 402
+    assert b_dec["error"] == "PAYMENT_DECLINED"
+    b_fail = {"status": "FAILED"}
+    assert _http_status_for_order(b_fail) == 503
+    assert b_fail["error"] == "FAILED"
+    assert _http_status_for_order({"status": "PAYMENT_UNKNOWN"}) == 202

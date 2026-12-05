@@ -1,0 +1,51 @@
+============================= test session starts =============================
+
+platform win32 -- Python 3.10.11, pytest-8.3.4, pluggy-1.7.0 -- C:\Users\yashw\Desktop\YASHWANTHRATHI_P1\.venv\Scripts\python.exe
+
+cachedir: .pytest_cache
+
+rootdir: C:\Users\yashw\Desktop\YASHWANTHRATHI_P1
+
+configfile: pytest.ini
+
+testpaths: tests
+
+plugins: anyio-4.16.0, asyncio-0.25.0
+
+asyncio: mode=strict, asyncio_default_fixture_loop_scope=function
+
+collecting ... collected 14 items
+
+
+
+tests/test_core_invariants.py::test_checkout_request_mutual_exclusivity PASSED [  7%]
+
+tests/test_core_invariants.py::test_request_hash_canonical_key_ordering PASSED [ 14%]
+
+tests/test_core_invariants.py::test_shard_conservation_randomized_simulation PASSED [ 21%]
+
+tests/test_core_invariants.py::test_http_status_mapping_for_terminal_and_unknown_orders PASSED [ 28%]
+
+tests/test_optimizer.py::test_worked_example_fewest_shipments_beats_greedy PASSED [ 35%]
+
+tests/test_optimizer.py::test_adversarial_set_cover_beats_both_greedy_heuristics PASSED [ 42%]
+
+tests/test_optimizer.py::test_shortest_distance_tie_break_on_equal_shipments PASSED [ 50%]
+
+tests/test_optimizer.py::test_safety_stock_reflected_in_available_and_explanation PASSED [ 57%]
+
+tests/test_optimizer.py::test_multi_unit_split_across_nodes_when_needed PASSED [ 64%]
+
+tests/test_optimizer.py::test_infeasible_returns_false PASSED            [ 71%]
+
+tests/test_optimizer.py::test_search_budget_respected_and_deterministic PASSED [ 78%]
+
+tests/test_optimizer.py::test_normalize_demand_and_haversine PASSED      [ 85%]
+
+tests/test_optimizer.py::test_dominance_pruning_does_not_prune_needed_split_pair PASSED [ 92%]
+
+tests/test_optimizer.py::test_exhaustive_brute_force_equivalence_on_random_instances PASSED [100%]
+
+
+
+============================= 14 passed in 0.69s ==============================

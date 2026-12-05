@@ -1,0 +1,131 @@
+{
+
+  "reservations": {
+
+    "unsharded_k1": {
+
+      "endpoint": "/reservations",
+
+      "shard_count": 1,
+
+      "requests": 1200,
+
+      "concurrency": 120,
+
+      "succeeded": 1200,
+
+      "elapsed_sec": 18.419,
+
+      "throughput_rps": 65.2,
+
+      "latency_ms": {
+
+        "p50": 1196.78,
+
+        "p95": 5335.07,
+
+        "p99": 7685.04
+
+      }
+
+    },
+
+    "sharded_k16": {
+
+      "endpoint": "/reservations",
+
+      "shard_count": 16,
+
+      "requests": 1200,
+
+      "concurrency": 120,
+
+      "succeeded": 1200,
+
+      "elapsed_sec": 4.047,
+
+      "throughput_rps": 296.5,
+
+      "latency_ms": {
+
+        "p50": 275.32,
+
+        "p95": 940.91,
+
+        "p99": 1416.15
+
+      }
+
+    },
+
+    "throughput_gain_multiplier": 4.55,
+
+    "p95_reduction_pct": 82.4
+
+  },
+
+  "checkout": {
+
+    "unsharded_k1": {
+
+      "endpoint": "/checkout",
+
+      "shard_count": 1,
+
+      "requests": 1200,
+
+      "concurrency": 120,
+
+      "succeeded": 1200,
+
+      "elapsed_sec": 22.942,
+
+      "throughput_rps": 52.3,
+
+      "latency_ms": {
+
+        "p50": 1795.29,
+
+        "p95": 5418.91,
+
+        "p99": 8443.62
+
+      }
+
+    },
+
+    "sharded_k16": {
+
+      "endpoint": "/checkout",
+
+      "shard_count": 16,
+
+      "requests": 1200,
+
+      "concurrency": 120,
+
+      "succeeded": 1200,
+
+      "elapsed_sec": 8.479,
+
+      "throughput_rps": 141.5,
+
+      "latency_ms": {
+
+        "p50": 665.57,
+
+        "p95": 1835.93,
+
+        "p99": 2521.5
+
+      }
+
+    },
+
+    "throughput_gain_multiplier": 2.71,
+
+    "p95_reduction_pct": 66.1
+
+  }
+
+}

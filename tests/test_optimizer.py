@@ -169,7 +169,7 @@ def test_dominance_pruning_does_not_prune_needed_split_pair():
 def test_exhaustive_brute_force_equivalence_on_random_instances():
     """
     Prove exact optimality of solve_optimal_allocation against exhaustive 2^N brute force
-    across 200 randomized multi-SKU, multi-unit, heterogeneous-distance instances.
+    across 600 randomized multi-SKU, multi-unit, heterogeneous-distance instances.
     """
     import itertools
     import random
@@ -177,7 +177,7 @@ def test_exhaustive_brute_force_equivalence_on_random_instances():
     rng = random.Random(202612)
     skus = ["A", "B", "C", "D", "E"]
 
-    for _ in range(200):
+    for _ in range(600):
         n_skus = rng.randint(2, 5)
         chosen_skus = skus[:n_skus]
         demand = {s: rng.randint(1, 3) for s in chosen_skus}

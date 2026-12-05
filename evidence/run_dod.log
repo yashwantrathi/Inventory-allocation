@@ -1,0 +1,93 @@
+Seeded {'total_nodes': 205, 'warehouses': 5, 'stores': 200, 'skus': 50, 'total_sellable': 1200}
+
+Injecting mid-run SIGKILL on api-1 (cb2ad53a8541)...
+
+{
+
+  "total_checkouts": 5000,
+
+  "abandoned_reservations_mixed": 40,
+
+  "burst_duration_sec": 25.16,
+
+  "throughput_rps": 198.7,
+
+  "latency_ms": {
+
+    "p50": 374.2,
+
+    "p95": 1278.12,
+
+    "p99": 2346.56
+
+  },
+
+  "http_status_counts": {
+
+    "402": 149,
+
+    "201": 869,
+
+    "409": 3921,
+
+    "202": 59,
+
+    "503": 2
+
+  },
+
+  "sigkill_interrupted_sockets": 0,
+
+  "replayed_keys": 500,
+
+  "replay_mismatches": 0,
+
+  "orders_before_replay": 1079,
+
+  "orders_after_replay": 1079,
+
+  "invariants": {
+
+    "passed": true,
+
+    "errors": [],
+
+    "totals": {
+
+      "initial_sellable": 1200,
+
+      "available": 8,
+
+      "reserved": 0,
+
+      "sold": 1192,
+
+      "conservation_ok": true
+
+    },
+
+    "orders_by_status": {
+
+      "FAILED": 2,
+
+      "CONFIRMED": 902,
+
+      "PAYMENT_DECLINED": 175
+
+    },
+
+    "payment_stats": {
+
+      "CHARGED": 902,
+
+      "DECLINED": 146,
+
+      "NOT_CHARGED": 29,
+
+      "PENDING": 0
+
+    }
+
+  }
+
+}

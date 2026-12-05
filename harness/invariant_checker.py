@@ -199,11 +199,17 @@ async def check_invariants(
                 if pr.status_code == 200:
                     payment_stats = pr.json()
                     charged_keys = set(payment_stats.get("charged_payment_keys", []))
-                    missing_in_pg = charged_keys - confirmed_payment_keys
+                    in_flight_rows = await conn.fetch(
+                        """
+                        SELECT payment_idempotency_key
+                        FROM orders
+                        WHERE status IN ('PAYMENT_PENDING', 'PAYMENT_SUCCEEDED', 'PAYMENT_UNKNOWN')
+                        """
+                    )
+                    in_flight_keys = {r["payment_idempotency_key"] for r in in_flight_rows}
+                    missing_in_pg = (charged_keys - confirmed_payment_keys) - in_flight_keys
                     uncharged_confirmed = confirmed_payment_keys - charged_keys
-                    # Note: if an order is still PAYMENT_SUCCEEDED in flight, allow only when zero in-flight
-                    in_flight = status_counts.get("PAYMENT_PENDING", 0) + status_counts.get("PAYMENT_SUCCEEDED", 0) + status_counts.get("PAYMENT_UNKNOWN", 0)
-                    if in_flight == 0 and (missing_in_pg or uncharged_confirmed):
+                    if missing_in_pg or uncharged_confirmed:
                         errors.append(
                             f"Payment ledger mismatch: charged_not_confirmed={len(missing_in_pg)}, "
                             f"confirmed_not_charged={len(uncharged_confirmed)}"

@@ -9,6 +9,7 @@ import logging
 import asyncpg
 
 from app.config import settings
+from app.db import run_tx_with_deadlock_retry
 from app.inventory import finalize_allocation_and_confirm, release_reservation_shards
 from app.payment_client import query_payment_status
 from app.saga import _compensate_order, finish_idempotency_if_pending
@@ -19,35 +20,42 @@ logger = logging.getLogger("inventory.workers")
 async def sweep_expired_reservations_once(pool: asyncpg.Pool) -> int:
     """Release one batch (looped while full) of expired ACTIVE reservations."""
     total = 0
+
+    async def _sweep_batch(conn: asyncpg.Connection) -> int:
+        rows = await conn.fetch(
+            """
+            SELECT id
+            FROM reservations
+            WHERE status = 'ACTIVE' AND expires_at <= NOW()
+            ORDER BY expires_at ASC
+            LIMIT 100
+            FOR UPDATE SKIP LOCKED
+            """
+        )
+        if not rows:
+            return 0
+        for r in rows:
+            res_id = r["id"]
+            await release_reservation_shards(conn, res_id)
+            await conn.execute(
+                """
+                UPDATE reservations
+                SET status = 'EXPIRED', updated_at = NOW()
+                WHERE id = $1
+                """,
+                res_id,
+            )
+        return len(rows)
+
     while True:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                rows = await conn.fetch(
-                    """
-                    SELECT id
-                    FROM reservations
-                    WHERE status = 'ACTIVE' AND expires_at <= NOW()
-                    ORDER BY expires_at ASC
-                    LIMIT 100
-                    FOR UPDATE SKIP LOCKED
-                    """
-                )
-                if not rows:
-                    break
-                for r in rows:
-                    res_id = r["id"]
-                    await release_reservation_shards(conn, res_id)
-                    await conn.execute(
-                        """
-                        UPDATE reservations
-                        SET status = 'EXPIRED', updated_at = NOW()
-                        WHERE id = $1
-                        """,
-                        res_id,
-                    )
-                total += len(rows)
-                if len(rows) < 100:
-                    break
+        batch_count = await run_tx_with_deadlock_retry(
+            pool, _sweep_batch, max_retries=settings.max_reserve_retries
+        )
+        if batch_count == 0:
+            break
+        total += batch_count
+        if batch_count < 100:
+            break
     return total
 
 
@@ -90,87 +98,97 @@ async def reconcile_unknown_payments_once(pool: asyncpg.Pool) -> int:
             else dict(row["requested_items"])
         )
 
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
-                if order is None or order["status"] != "PAYMENT_UNKNOWN":
-                    continue
+        async def _apply_reconcile(conn: asyncpg.Connection) -> int:
+            order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
+            if order is None or order["status"] != "PAYMENT_UNKNOWN":
+                return 0
 
-                if res.state == "CHARGED":
-                    await conn.execute(
-                        """
-                        UPDATE orders
-                        SET status = 'PAYMENT_SUCCEEDED',
-                            payment_tx_id = COALESCE($2, payment_tx_id),
-                            updated_at = NOW()
-                        WHERE id = $1
-                        """,
-                        order_id,
-                        res.tx_id,
-                    )
-                    await finalize_allocation_and_confirm(
-                        conn,
-                        order_id,
-                        order["reservation_id"],
-                        demand,
-                        float(order["customer_lat"]),
-                        float(order["customer_lon"]),
-                    )
-                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                    await finish_idempotency_if_pending(conn, order)
-                    processed += 1
+            if res.state == "CHARGED":
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'PAYMENT_SUCCEEDED',
+                        payment_tx_id = COALESCE($2, payment_tx_id),
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order_id,
+                    res.tx_id,
+                )
+                await finalize_allocation_and_confirm(
+                    conn,
+                    order_id,
+                    order["reservation_id"],
+                    demand,
+                    float(order["customer_lat"]),
+                    float(order["customer_lon"]),
+                )
+                order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                await finish_idempotency_if_pending(conn, order)
+                return 1
 
-                elif res.state in ("DECLINED", "NOT_CHARGED"):
-                    await _compensate_order(
-                        conn,
-                        order_id,
-                        order["reservation_id"],
-                        "PAYMENT_DECLINED",
-                        res.error or res.state,
-                    )
-                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                    await finish_idempotency_if_pending(conn, order)
-                    processed += 1
+            if res.state in ("DECLINED", "NOT_CHARGED"):
+                await _compensate_order(
+                    conn,
+                    order_id,
+                    order["reservation_id"],
+                    "PAYMENT_DECLINED",
+                    res.error or res.state,
+                )
+                order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                await finish_idempotency_if_pending(conn, order)
+                return 1
 
-                elif res.state == "NOT_FOUND":
-                    # Gateway confirmed no charge record exists; compensate as FAILED (not card decline).
-                    await _compensate_order(
-                        conn,
-                        order_id,
-                        order["reservation_id"],
-                        "FAILED",
-                        res.error or "charge_not_found_at_provider",
-                    )
-                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                    await finish_idempotency_if_pending(conn, order)
-                    processed += 1
+            if res.state == "NOT_FOUND":
+                # Gateway confirmed no charge record exists; compensate as FAILED (not card decline).
+                await _compensate_order(
+                    conn,
+                    order_id,
+                    order["reservation_id"],
+                    "FAILED",
+                    res.error or "charge_not_found_at_provider",
+                )
+                order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                await finish_idempotency_if_pending(conn, order)
+                return 1
 
-                else:
-                    attempts = int(order["reconcile_attempts"]) + 1
-                    if attempts >= settings.max_reconcile_attempts:
-                        await _compensate_order(
-                            conn,
-                            order_id,
-                            order["reservation_id"],
-                            "FAILED",
-                            f"reconciliation_exhausted:{res.state}",
-                        )
-                        order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                        await finish_idempotency_if_pending(conn, order)
-                    else:
-                        backoff = min(10, 1 + attempts)
-                        await conn.execute(
-                            """
-                            UPDATE orders
-                            SET reconcile_attempts = $2,
-                                next_reconcile_at = NOW() + make_interval(secs => $3),
-                                updated_at = NOW()
-                            WHERE id = $1
-                            """,
-                            order_id,
-                            attempts,
-                            float(backoff),
-                        )
+            attempts = int(order["reconcile_attempts"]) + 1
+            if attempts >= settings.max_reconcile_attempts:
+                # External payment status remains unverified (PENDING/UNREACHABLE):
+                # NEVER declare the payment failed or release stock without proof.
+                # Keep PAYMENT_UNKNOWN with reserved hold and slow-poll every 60s.
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET reconcile_attempts = $2,
+                        payment_error = $3,
+                        next_reconcile_at = NOW() + INTERVAL '60 seconds',
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order_id,
+                    attempts,
+                    f"unverified_manual_review:{res.state.lower()}",
+                )
+            else:
+                backoff = min(10, 1 + attempts)
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET reconcile_attempts = $2,
+                        next_reconcile_at = NOW() + make_interval(secs => $3),
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order_id,
+                    attempts,
+                    float(backoff),
+                )
+            return 0
+
+        processed += await run_tx_with_deadlock_retry(
+            pool, _apply_reconcile, max_retries=settings.max_reserve_retries
+        )
     return processed
 
 
@@ -216,101 +234,112 @@ async def recover_crashed_sagas_once(pool: asyncpg.Pool) -> int:
         )
 
         if row["status"] == "PAYMENT_SUCCEEDED":
-            async with pool.acquire() as conn:
-                async with conn.transaction():
-                    order = await conn.fetchrow(
-                        "SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id
+            async def _recover_succeeded(conn: asyncpg.Connection) -> int:
+                order = await conn.fetchrow(
+                    "SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id
+                )
+                if order is not None and order["status"] == "PAYMENT_SUCCEEDED":
+                    await finalize_allocation_and_confirm(
+                        conn,
+                        order_id,
+                        order["reservation_id"],
+                        demand,
+                        float(order["customer_lat"]),
+                        float(order["customer_lon"]),
                     )
-                    if order is not None and order["status"] == "PAYMENT_SUCCEEDED":
-                        await finalize_allocation_and_confirm(
-                            conn,
-                            order_id,
-                            order["reservation_id"],
-                            demand,
-                            float(order["customer_lat"]),
-                            float(order["customer_lon"]),
-                        )
-                        order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                        await finish_idempotency_if_pending(conn, order)
-                        recovered += 1
+                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                    await finish_idempotency_if_pending(conn, order)
+                    return 1
+                return 0
+
+            recovered += await run_tx_with_deadlock_retry(
+                pool, _recover_succeeded, max_retries=settings.max_reserve_retries
+            )
 
         elif row["status"] == "PAYMENT_PENDING":
             res = await query_payment_status(row["payment_idempotency_key"])
-            async with pool.acquire() as conn:
-                async with conn.transaction():
-                    order = await conn.fetchrow(
-                        "SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id
+
+            async def _recover_pending(conn: asyncpg.Connection) -> int:
+                order = await conn.fetchrow(
+                    "SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id
+                )
+                if (
+                    order is None
+                    or order["status"] != "PAYMENT_PENDING"
+                    or order["lease_owner"] != settings.replica_id
+                ):
+                    return 0
+
+                if res.state == "CHARGED":
+                    await conn.execute(
+                        """
+                        UPDATE orders
+                        SET status = 'PAYMENT_SUCCEEDED',
+                            payment_tx_id = COALESCE($2, payment_tx_id),
+                            updated_at = NOW()
+                        WHERE id = $1
+                        """,
+                        order_id,
+                        res.tx_id,
                     )
-                    if order is None or order["status"] != "PAYMENT_PENDING":
-                        continue
+                    await finalize_allocation_and_confirm(
+                        conn,
+                        order_id,
+                        order["reservation_id"],
+                        demand,
+                        float(order["customer_lat"]),
+                        float(order["customer_lon"]),
+                    )
+                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                    await finish_idempotency_if_pending(conn, order)
+                    return 1
 
-                    if res.state == "CHARGED":
-                        await conn.execute(
-                            """
-                            UPDATE orders
-                            SET status = 'PAYMENT_SUCCEEDED',
-                                payment_tx_id = COALESCE($2, payment_tx_id),
-                                updated_at = NOW()
-                            WHERE id = $1
-                            """,
-                            order_id,
-                            res.tx_id,
-                        )
-                        await finalize_allocation_and_confirm(
-                            conn,
-                            order_id,
-                            order["reservation_id"],
-                            demand,
-                            float(order["customer_lat"]),
-                            float(order["customer_lon"]),
-                        )
-                        order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                        await finish_idempotency_if_pending(conn, order)
-                        recovered += 1
+                if res.state in ("DECLINED", "NOT_CHARGED"):
+                    await _compensate_order(
+                        conn,
+                        order_id,
+                        order["reservation_id"],
+                        "PAYMENT_DECLINED",
+                        res.error or f"recovered_{res.state.lower()}",
+                    )
+                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                    await finish_idempotency_if_pending(conn, order)
+                    return 1
 
-                    elif res.state in ("DECLINED", "NOT_CHARGED"):
-                        await _compensate_order(
-                            conn,
-                            order_id,
-                            order["reservation_id"],
-                            "PAYMENT_DECLINED",
-                            res.error or f"recovered_{res.state.lower()}",
-                        )
-                        order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                        await finish_idempotency_if_pending(conn, order)
-                        recovered += 1
+                if res.state == "NOT_FOUND":
+                    await _compensate_order(
+                        conn,
+                        order_id,
+                        order["reservation_id"],
+                        "FAILED",
+                        res.error or "recovered_charge_not_attempted",
+                    )
+                    order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                    await finish_idempotency_if_pending(conn, order)
+                    return 1
 
-                    elif res.state == "NOT_FOUND":
-                        await _compensate_order(
-                            conn,
-                            order_id,
-                            order["reservation_id"],
-                            "FAILED",
-                            res.error or "recovered_charge_not_attempted",
-                        )
-                        order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                        await finish_idempotency_if_pending(conn, order)
-                        recovered += 1
+                # PENDING or UNREACHABLE: never treat lack of response as decline; retain hold and reconcile.
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'PAYMENT_UNKNOWN',
+                        payment_error = $2,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        next_reconcile_at = NOW() + INTERVAL '1 second',
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order_id,
+                    f"recovered_{res.state.lower()}",
+                )
+                order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+                await finish_idempotency_if_pending(conn, order)
+                return 1
 
-                    else:
-                        # PENDING or UNREACHABLE: never treat lack of response as decline; retain hold and reconcile.
-                        await conn.execute(
-                            """
-                            UPDATE orders
-                            SET status = 'PAYMENT_UNKNOWN',
-                                payment_error = $2,
-                                lease_owner = NULL,
-                                lease_expires_at = NULL,
-                                next_reconcile_at = NOW() + INTERVAL '1 second',
-                                updated_at = NOW()
-                            WHERE id = $1
-                            """,
-                            order_id,
-                            f"recovered_{res.state.lower()}",
-                        )
-                        order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
-                        await finish_idempotency_if_pending(conn, order)
-                        recovered += 1
+            recovered += await run_tx_with_deadlock_retry(
+                pool, _recover_pending, max_retries=settings.max_reserve_retries
+            )
 
     return recovered
 

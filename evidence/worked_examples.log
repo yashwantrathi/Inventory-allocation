@@ -1,0 +1,35 @@
+Running WE-1: Hold and expiry without API call...
+
+  PASS WE-1
+
+Running WE-2: Last-unit race across two replicas...
+
+  PASS WE-2
+
+Running WE-3: Payment declined releases reservation...
+
+  PASS WE-3
+
+Running WE-4: Payment unknown (both CHARGED and NOT_CHARGED reconciliation)...
+
+  PASS WE-4
+
+Running WE-5: Fewest shipments beats greedy nearest-node-per-line + Explanation API...
+
+  PASS WE-5
+
+Running WE-6: Safety stock strictly protected...
+
+  PASS WE-6
+
+Running WE-7: Concurrent in-flight Idempotency-Key coalescing...
+
+  PASS WE-7
+
+Running WE-8: SIGKILL replica mid-saga after payment succeeds...
+
+  PASS WE-8
+
+
+
+ALL 8 WORKED EXAMPLES PASSED in 20.88s

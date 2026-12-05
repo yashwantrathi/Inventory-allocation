@@ -1,0 +1,43 @@
+{
+
+  "passed": true,
+
+  "errors": [],
+
+  "totals": {
+
+    "initial_sellable": 1200,
+
+    "available": 8,
+
+    "reserved": 0,
+
+    "sold": 1192,
+
+    "conservation_ok": true
+
+  },
+
+  "orders_by_status": {
+
+    "FAILED": 2,
+
+    "CONFIRMED": 902,
+
+    "PAYMENT_DECLINED": 175
+
+  },
+
+  "payment_stats": {
+
+    "CHARGED": 902,
+
+    "DECLINED": 146,
+
+    "NOT_CHARGED": 29,
+
+    "PENDING": 0
+
+  }
+
+}
