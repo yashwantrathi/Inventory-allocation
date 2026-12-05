@@ -140,7 +140,7 @@ async def run_dod(
         tasks = [asyncio.create_task(fire_one(k, p)) for k, p in requests_spec]
         for idx in range(abandoned_reservations):
             tasks.append(asyncio.create_task(fire_abandoned_hold(idx)))
-        if kill_replica_mid_run and api1_cid:
+        if kill_replica_mid_run and kill_cid:
             tasks.append(asyncio.create_task(killer()))
         await asyncio.gather(*tasks)
         elapsed_burst = time.perf_counter() - t0
