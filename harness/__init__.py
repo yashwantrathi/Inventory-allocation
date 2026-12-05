@@ -1,1 +1,1 @@
-"""Assessment harness: data generator, chaos runners, benchmarks, and invariant checker."""
+"""Verification harness: data generator, chaos runners, benchmarks, and invariant checker."""

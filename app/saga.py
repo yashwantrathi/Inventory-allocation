@@ -81,6 +81,48 @@ async def build_order_payload(conn: asyncpg.Connection, order_id: UUID) -> dict[
     }
 
 
+async def _check_or_finalize_oos_on_contention(
+    pool: asyncpg.Pool,
+    demand: dict[str, int],
+    customer_lat: float,
+    customer_lon: float,
+    attempt: int,
+    idem_key: str,
+    method: str,
+    path: str,
+    exhausted_msg: str,
+) -> Optional[tuple[int, dict[str, Any]]]:
+    """
+    On late contention/deadlock retries, re-check committed stock feasibility across all nodes:
+    allow bounded extra re-plan retries while committed stock can still cover the cart; only
+    emit 409 once globally infeasible or retry budget is strictly exhausted.
+    """
+    if attempt < settings.max_reserve_retries - 1:
+        return None
+    hard_cap = settings.max_reserve_retries + 2
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            candidates = await fetch_candidate_nodes(
+                conn, list(demand.keys()), customer_lat, customer_lon
+            )
+            feasible = solve_optimal_allocation(
+                demand,
+                candidates,
+                max_nodes_visited=settings.optimizer_max_nodes_visited,
+                time_budget_ms=settings.optimizer_time_budget_ms,
+            ).feasible
+            if not feasible or attempt >= hard_cap:
+                msg = (
+                    "Insufficient online-sellable stock across all nodes"
+                    if not feasible
+                    else exhausted_msg
+                )
+                err_body = {"error": "OUT_OF_STOCK", "message": msg}
+                await complete_idempotency(conn, idem_key, method, path, 409, err_body)
+                return 409, err_body
+    return None
+
+
 async def create_reservation(
     pool: asyncpg.Pool,
     req: ReserveRequest,
@@ -92,7 +134,7 @@ async def create_reservation(
     demand = normalize_demand([(item.sku_id, item.qty) for item in req.items])
     ttl = req.ttl_seconds if req.ttl_seconds is not None else settings.reservation_ttl_seconds
 
-    for attempt in range(settings.max_reserve_retries):
+    for attempt in range(settings.max_reserve_retries + 3):
         reservation_id = uuid4()
         try:
             async with pool.acquire() as conn:
@@ -163,16 +205,20 @@ async def create_reservation(
                     await complete_idempotency(conn, idem_key, method, path, 201, body)
                     return 201, body
         except (InsufficientNodeStockError, asyncpg.exceptions.DeadlockDetectedError):
-            if attempt == settings.max_reserve_retries - 1:
-                async with pool.acquire() as conn:
-                    async with conn.transaction():
-                        err_body = {
-                            "error": "OUT_OF_STOCK",
-                            "message": "Contended stock exhausted during reservation",
-                        }
-                        await complete_idempotency(conn, idem_key, method, path, 409, err_body)
-                        return 409, err_body
-            await asyncio.sleep(random.uniform(0.005, 0.02) * (attempt + 1))
+            oos = await _check_or_finalize_oos_on_contention(
+                pool,
+                demand,
+                req.customer_lat,
+                req.customer_lon,
+                attempt,
+                idem_key,
+                method,
+                path,
+                "Contended stock exhausted during reservation",
+            )
+            if oos is not None:
+                return oos
+            await asyncio.sleep(random.uniform(0.005, 0.02) * min(attempt + 1, settings.max_reserve_retries))
 
     return 409, {"error": "OUT_OF_STOCK", "message": "Unable to reserve stock"}
 
@@ -376,7 +422,7 @@ async def execute_checkout(
         assert req.items is not None
         demand = normalize_demand([(i.sku_id, i.qty) for i in req.items])
         reserved_ok = False
-        for attempt in range(settings.max_reserve_retries):
+        for attempt in range(settings.max_reserve_retries + 3):
             reservation_id = uuid4()
             try:
                 async with pool.acquire() as conn:
@@ -466,16 +512,20 @@ async def execute_checkout(
                         reserved_ok = True
                         break
             except (InsufficientNodeStockError, asyncpg.exceptions.DeadlockDetectedError):
-                if attempt == settings.max_reserve_retries - 1:
-                    async with pool.acquire() as conn:
-                        async with conn.transaction():
-                            body = {
-                                "error": "OUT_OF_STOCK",
-                                "message": "Contended stock exhausted during checkout",
-                            }
-                            await complete_idempotency(conn, idem_key, method, path, 409, body)
-                            return 409, body
-                await asyncio.sleep(random.uniform(0.005, 0.02) * (attempt + 1))
+                oos = await _check_or_finalize_oos_on_contention(
+                    pool,
+                    demand,
+                    customer_lat,
+                    customer_lon,
+                    attempt,
+                    idem_key,
+                    method,
+                    path,
+                    "Contended stock exhausted during checkout",
+                )
+                if oos is not None:
+                    return oos
+                await asyncio.sleep(random.uniform(0.005, 0.02) * min(attempt + 1, settings.max_reserve_retries))
         if not reserved_ok:
             return 409, {"error": "OUT_OF_STOCK"}
 

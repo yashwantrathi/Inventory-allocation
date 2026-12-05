@@ -1,8 +1,8 @@
-# Omnichannel Inventory Reservation & Allocation Engine (Aptos P1)
+# Omnichannel Inventory Reservation & Allocation Engine
 
-A high-concurrency, crash-recoverable omnichannel inventory reservation, payment saga, and set-cover fulfilment allocation engine built for **Problem 1** of the Aptos Intern Hiring Assessment.
+A high-concurrency, crash-recoverable omnichannel inventory reservation, payment saga, and set-cover fulfilment allocation engine.
 
-See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency strategy, failure-mode matrix, and deliberate scope trade-offs.
+See [DESIGN.md](./DESIGN.md) (1–2 page executive overview), [DESIGN.pdf](./DESIGN.pdf) (rendered PDF with diagrams), and [docs/DESIGN_DETAIL.md](./docs/DESIGN_DETAIL.md) (extended state/sequence diagrams and trade-offs).
 
 ---
 
@@ -24,7 +24,7 @@ See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency 
 - **In-Flight Idempotency Coalescing**: Every write requires `Idempotency-Key` (`400` if missing, `422` on payload mismatch). Concurrent duplicates wait for the active owner and return the exact original status code and JSON body.
 - **Level 2 & Level 3 Extensions**:
   - Strictly beats greedy split-shipment rate (`34.0%` vs `98.5%` on 200 multi-SKU carts).
-  - Survives `SIGKILL` across all 6 crash points (`PAYMENT_PENDING` pre-gateway, post-gateway, `PAYMENT_UNKNOWN`, `PAYMENT_SUCCEEDED`, mid-Step-3 confirmation, and mid-idempotency persistence) with zero leaked reservations.
+  - Survives `SIGKILL` across all 6 crash points (`PAYMENT_PENDING` pre-gateway, post-gateway, `PAYMENT_UNKNOWN`, `PAYMENT_SUCCEEDED`, mid-Step-3 confirmation, and mid-idempotency persistence) on both `api-1` and `api-2` with zero leaked reservations.
   - Hot-SKU sharded counters (`2.15x` `/reservations` and `2.38x` `/checkout` throughput gain).
   - Allocation Explanation API (`GET /orders/{order_id}/allocation-explanation` and `POST /allocations/plan`).
 
@@ -33,8 +33,10 @@ See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency 
 ## Project Layout
 
 ```
-├── DESIGN.md                        # Architecture, schema, consistency, failure modes & trade-offs
-├── docker-compose.yml               # Postgres 16 + payment-mock + api-1 + api-2 + nginx lb
+├── DESIGN.md                        # 1–2 page executive design doc (assumptions, diagrams, consistency, limits)
+├── DESIGN.pdf                       # Rendered PDF of DESIGN.md + diagrams (Mermaid-free inspection)
+├── docs/DESIGN_DETAIL.md            # Detailed lock hierarchy, state machine, sequence diagrams & trade-offs
+├── docker-compose.yml               # Postgres 16 + payment-mock + api-1 + api-2 + nginx lb (zero manual setup)
 ├── Dockerfile                       # API service image
 ├── db/schema.sql                    # PostgreSQL DDL with conservation CHECK constraints
 ├── app/                             # Application code (FastAPI + asyncpg + optimizer + saga workers)
@@ -45,7 +47,7 @@ See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency 
     ├── generator.py                 # 5 warehouses + 200 stores + 50 SKUs (~1,200 units) generator
     ├── invariant_checker.py         # Direct Postgres + payment-ledger conservation verifier
     ├── run_worked_examples.py       # Automated runner for all 8 worked examples + SIGKILL
-    ├── run_adversarial_tests.py     # Adversarial edge/chaos suite (19 tests: expiry, 6 SIGKILL points, SKIP LOCKED, rebalance, contention)
+    ├── run_adversarial_tests.py     # Expanded adversarial chaos suite (expiry, 6 SIGKILL points, 20x race, rebalance)
     ├── test_real_5min_expiry.py     # Genuine 300-second default-TTL automatic expiry verifier
     ├── run_dod.py                   # 5,000 concurrent checkouts + 40 abandoned holds + SIGKILL + 500 replays
     ├── benchmark_allocation.py      # Greedy vs Branch-and-Bound split-shipment benchmark
@@ -62,14 +64,18 @@ See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency 
 
 ---
 
-## Quick Start (Windows PowerShell)
+## Quick Start
 
-### 1. Start the Full Docker Stack
+### 1. Start the Full Stack (Zero Manual Steps Required)
 
-```powershell
+Works identically on **Windows PowerShell**, **Linux**, and **macOS** — no `.env` copy or flags required (`docker-compose.yml` provides all safe defaults):
+
+```bash
 docker compose up -d --build
 docker compose ps
 ```
+
+*(Note: plain `docker compose up` in foreground also initializes PostgreSQL schema and starts all 5 healthy services automatically; optional `.env` overrides can be copied from `.env.example`.)*
 
 Services exposed locally:
 - Load Balancer (Nginx -> `api-1`, `api-2`): `http://127.0.0.1:8000`
@@ -78,20 +84,28 @@ Services exposed locally:
 - Mock Payment Gateway: `http://127.0.0.1:8090`
 - PostgreSQL 16: `postgresql://postgres:postgres@127.0.0.1:5432/inventory`
 
-### 2. Optional Environment Configuration & Python Virtual Environment
+### 2. Set Up Python Virtual Environment (Tests & Harness)
 
+**Windows PowerShell:**
 ```powershell
-# Optional: copy .env.example to .env to customize ports, leases, or DB URL
-Copy-Item .env.example .env
-
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-*(On Linux / macOS / Git Bash: `python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`)*
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+```
 
-### 3. Run Tests, Harness, and Benchmarks
+*(Optional custom env file before local host runs: `Copy-Item .env.example .env` on Windows or `cp .env.example .env` on Linux/macOS.)*
+
+### 3. Run Tests, Benchmarks, and DoD Suite
+
+Replace `.\.venv\Scripts\python.exe` with `python` when inside an activated Linux/macOS `.venv`:
 
 ```powershell
 # 1. Unit, exhaustive brute-force optimizer equivalence & property tests (expected: 16 passed)
@@ -100,7 +114,7 @@ python -m venv .venv
 # 2. All 8 worked examples including live SIGKILL mid-saga (expected: ALL 8 PASSED)
 .\.venv\Scripts\python.exe -m harness.run_worked_examples
 
-# 3. Full adversarial edge & chaos suite (expected: ALL ADVERSARIAL TESTS (Tests 1-17) PASSED)
+# 3. Adversarial edge & chaos suite (expected: ALL ADVERSARIAL TESTS (Tests 1-17) PASSED)
 .\.venv\Scripts\python.exe -m harness.run_adversarial_tests
 
 # 4. Allocation split-shipment benchmark vs greedy (expected: ~34% vs ~98.5% split rate)
@@ -111,6 +125,8 @@ python -m venv .venv
 
 # 6. Full Definition-of-Done chaos run: 5,000 checkouts + 40 abandoned holds + SIGKILL + 500 replays
 .\.venv\Scripts\python.exe -m harness.run_dod
+#    Optional: kill api-2 and wait full 6 minutes post-kill:
+.\.venv\Scripts\python.exe -m harness.run_dod --kill-service api-2 --post-kill-wait-sec 360
 
 # 7. Genuine 5-minute (300s) default-TTL expiry test (~5m05s wall clock)
 .\.venv\Scripts\python.exe -m harness.test_real_5min_expiry
@@ -146,24 +162,38 @@ python -m venv .venv
 
 ## API Endpoints & Examples
 
-```powershell
+**Linux / macOS (`curl`):**
+```bash
 # 1. Create a 5-minute reservation (Idempotency-Key required)
-curl.exe -X POST http://127.0.0.1:8000/reservations `
+curl -sS -X POST http://127.0.0.1:8000/reservations \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: res-demo-001" \
+  -d '{"items":[{"sku_id":"SKU-001","qty":1},{"sku_id":"SKU-002","qty":1}],"customer_lat":12.9716,"customer_lon":77.5946}'
+
+# 2. Checkout from reservation_id OR inline items (Idempotency-Key required)
+curl -sS -X POST http://127.0.0.1:8000/checkout \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: chk-demo-001" \
+  -d '{"items":[{"sku_id":"SKU-001","qty":1}],"card_token":"always_succeed"}'
+
+# 3. Inspect allocation explanation ("why this node")
+curl -sS http://127.0.0.1:8000/orders/<order_id>/allocation-explanation
+
+# 4. Inspect real-time inventory conservation totals
+curl -sS http://127.0.0.1:8000/inventory
+```
+
+**Windows PowerShell (`curl.exe`):**
+```powershell
+curl.exe -sS -X POST http://127.0.0.1:8000/reservations `
   -H "Content-Type: application/json" `
   -H "Idempotency-Key: res-demo-001" `
   -d "{\"items\":[{\"sku_id\":\"SKU-001\",\"qty\":1},{\"sku_id\":\"SKU-002\",\"qty\":1}],\"customer_lat\":12.9716,\"customer_lon\":77.5946}"
 
-# 2. Checkout from reservation_id OR inline items (Idempotency-Key required)
-curl.exe -X POST http://127.0.0.1:8000/checkout `
+curl.exe -sS -X POST http://127.0.0.1:8000/checkout `
   -H "Content-Type: application/json" `
   -H "Idempotency-Key: chk-demo-001" `
   -d "{\"items\":[{\"sku_id\":\"SKU-001\",\"qty\":1}],\"card_token\":\"always_succeed\"}"
-
-# 3. Inspect allocation explanation ("why this node")
-curl.exe http://127.0.0.1:8000/orders/<order_id>/allocation-explanation
-
-# 4. Inspect real-time inventory conservation totals
-curl.exe http://127.0.0.1:8000/inventory
 ```
 
 | Method & Path | Description |
@@ -207,12 +237,12 @@ All numbers below were measured directly against the running 5-container Docker 
 
 ---
 
-## Known Limitations
+## Known Limits
 
 1. **Single PostgreSQL Primary**: Provides strict linearizability and zero-oversell without 2PC complexity, but PostgreSQL itself is a single point of failure unless backed by synchronous streaming replication (Patroni/Multi-AZ).
-2. **Unverified `PAYMENT_UNKNOWN` Hold Retention**: If the external payment gateway stays unreachable (`503`) or `PENDING` past `max_reconcile_attempts=30`, unverified orders stay in `PAYMENT_UNKNOWN` (slow-polling every `60 s` with `reserved` held) rather than releasing stock and risking double-selling a paid order.
+2. **Unverified `PAYMENT_UNKNOWN` Hold Retention**: If the external payment gateway stays unreachable (`503`) or `PENDING` past `max_reconcile_attempts=30`, unverified orders stay in `PAYMENT_UNKNOWN` (slow-polling every `60 s` with `reserved` held) rather than releasing stock and risking double-selling a paid order; there is no operator manual-override admin endpoint in scope.
 3. **Static Shard Counts**: `shard_count` is assigned at seed time; an unpredicted SKU spiking from normal traffic to flash-sale traffic remains at `K=4` until re-seeded.
-4. **Per-Order Sequential Optimization**: Each order optimizes independently without cross-order wave batching; global optimality across simultaneous orders is traded for sub-millisecond checkout latency.
+4. **Per-Order Sequential Optimization**: Each order optimizes independently without cross-order wave batching; global optimality across simultaneous orders is traded for `< 1 ms` optimization latency.
 5. **Polling-Based Background Workers**: `expiry_reaper`, `payment_reconciler`, and `saga_crash_recovery` poll every `1 s` using `FOR UPDATE SKIP LOCKED`, adding up to ~1 s tail latency on expiry/recovery.
 6. **In-Flight Idempotency Polling**: Concurrent duplicates poll every `40 ms` rather than using PostgreSQL `LISTEN/NOTIFY`.
 
@@ -230,6 +260,11 @@ All numbers below were measured directly against the running 5-container Docker 
 
 ## Packaging Submission Zip
 
+Build the reproducible submission archive (`YashwanthRathi_P1.zip`) from a clean clone (with one top-level project folder, preserving `.git` history and committed `evidence/` logs, while excluding `.venv`, `__pycache__`, `.pytest_cache`, and local `.env`):
+
 ```powershell
-git archive --format=zip --output=YashwanthRathi_P1.zip HEAD
+# PowerShell: clone HEAD cleanly and zip with single top-level folder YashwanthRathi_P1\
+git clone . "$env:TEMP\YashwanthRathi_P1"
+Compress-Archive -Path "$env:TEMP\YashwanthRathi_P1" -DestinationPath "YashwanthRathi_P1.zip" -Force
+Remove-Item -Recurse -Force "$env:TEMP\YashwanthRathi_P1"
 ```

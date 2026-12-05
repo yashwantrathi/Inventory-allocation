@@ -6,4 +6,6 @@ harness_results/
 evidence/
 .venv/
 *.md
+*.pdf
+docs/
 tests/

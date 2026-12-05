@@ -22,7 +22,6 @@ services:
       retries: 15
 
   payment-mock:
-    image: yashwanthrathi26/inventory-payment-mock:latest
     build:
       context: ./harness/mock_payment
     environment:
@@ -39,7 +38,6 @@ services:
       retries: 10
 
   api-1:
-    image: yashwanthrathi26/inventory-api:latest
     build:
       context: .
     environment:
@@ -69,7 +67,6 @@ services:
       retries: 15
 
   api-2:
-    image: yashwanthrathi26/inventory-api:latest
     build:
       context: .
     environment:

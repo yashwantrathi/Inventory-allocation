@@ -129,6 +129,43 @@ async def test_2_expiry_vs_checkout_delete_race() -> None:
     print("  PASS Test 2")
 
 
+async def test_2b_multi_round_last_unit_race() -> None:
+    print("Test 2b: 20 rounds of simultaneous cross-replica last-unit race (always one 201, one 409)...")
+    for r_idx in range(20):
+        await seed_via_api(
+            LB_URL,
+            {
+                "reset": True,
+                "nodes": [{"node_id": "W1", "node_type": "WAREHOUSE", "lat": 0.0, "lon": 0.0}],
+                "inventory": [{"sku_id": "LAST", "node_id": "W1", "on_hand": 1, "safety_stock": 0, "shard_count": 4}],
+            },
+            DEFAULT_PAYMENT_URL,
+        )
+        async with httpx.AsyncClient(timeout=15.0) as c1, httpx.AsyncClient(timeout=15.0) as c2:
+            ev = asyncio.Event()
+            ready = 0
+
+            async def shoot(client: httpx.AsyncClient, url: str, suffix: str) -> httpx.Response:
+                nonlocal ready
+                ready += 1
+                if ready == 2:
+                    ev.set()
+                await ev.wait()
+                return await client.post(
+                    f"{url}/checkout",
+                    headers={"Idempotency-Key": f"t2b-{r_idx}-{suffix}-{uuid4()}"},
+                    json={"items": [{"sku_id": "LAST", "qty": 1}], "card_token": "always_succeed"},
+                )
+
+            r1, r2 = await asyncio.gather(shoot(c1, R1_URL, "r1"), shoot(c2, R2_URL, "r2"))
+            codes = sorted([r1.status_code, r2.status_code])
+            assert codes == [201, 409], f"Round {r_idx} failed: {codes} ({r1.text} | {r2.text})"
+            inv = (await c1.get(f"{LB_URL}/inventory/LAST/W1")).json()
+            assert inv["sold"] == 1 and inv["available"] == 0 and inv["reserved"] == 0, inv
+        await _assert_invariants(f"Test 2b round {r_idx}", zero_res=True)
+    print("  PASS Test 2b (20/20 rounds: exactly one 201 and one 409, zero oversell)")
+
+
 async def test_3_expiry_after_container_restart() -> None:
     print("Test 3: Reservation expiry completes automatically across replica container restarts...")
     await seed_via_api(
@@ -404,7 +441,7 @@ async def test_7_sigkill_payment_pending_after_gateway_and_unreachable() -> None
     await _assert_invariants("Test 7b", zero_res=True)
     print("  PASS Test 7b")
 
-    print("Test 7c: SIGKILL while order is in PAYMENT_UNKNOWN -> stock stays reserved, api-2 reconciles CONFIRMED...")
+    print("Test 7c: SIGKILL api-2 while order is in PAYMENT_UNKNOWN -> stock stays reserved, api-1 reconciles CONFIRMED...")
     await seed_via_api(
         LB_URL,
         {
@@ -416,19 +453,19 @@ async def test_7_sigkill_payment_pending_after_gateway_and_unreachable() -> None
     )
     async with httpx.AsyncClient(timeout=15.0) as client:
         r_unk = await client.post(
-            f"{R1_URL}/checkout",
+            f"{R2_URL}/checkout",
             headers={"Idempotency-Key": f"t7c-{uuid4()}"},
             json={"items": [{"sku_id": "A", "qty": 1}], "card_token": "timeout_then_charged"},
         )
         assert r_unk.status_code == 202 and r_unk.json()["status"] == "PAYMENT_UNKNOWN", r_unk.text
         oid_7c = UUID(r_unk.json()["order_id"])
 
-        # Confirm stock is held while PAYMENT_UNKNOWN before killing api-1
+        # Confirm stock is held while PAYMENT_UNKNOWN before killing api-2
         inv_unk = (await client.get(f"{LB_URL}/inventory/A/W1")).json()
         assert inv_unk["reserved"] == 1 and inv_unk["available"] == 2 and inv_unk["sold"] == 0, inv_unk
 
-    api1_cid_7c = _run(["docker", "compose", "ps", "-q", "api-1"])
-    _run(["docker", "kill", "--signal=SIGKILL", api1_cid_7c])
+    api2_cid_7c = _run(["docker", "compose", "ps", "-q", "api-2"])
+    _run(["docker", "kill", "--signal=SIGKILL", api2_cid_7c])
     conn = await asyncpg.connect(DEFAULT_DB_URL)
     try:
         cur_7c = None
@@ -442,8 +479,8 @@ async def test_7_sigkill_payment_pending_after_gateway_and_unreachable() -> None
         assert cur_7c is not None and cur_7c["status"] == "CONFIRMED", cur_7c
     finally:
         await conn.close()
-        _run(["docker", "compose", "start", "api-1"])
-        await _wait_healthy(R1_URL)
+        _run(["docker", "compose", "start", "api-2"])
+        await _wait_healthy(R2_URL)
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         pstats_7c = (await client.get(f"{DEFAULT_PAYMENT_URL}/stats")).json()
@@ -480,7 +517,7 @@ async def test_8_9_10_idempotency_edge_cases_and_restart() -> None:
         )
         assert r_both.status_code == 422, r_both.text
 
-        # Test 8: Same Idempotency-Key with different payload across replicas -> 422
+        # Test 8: Same Idempotency-Key replay (identical) AND different payload -> 422 across replicas
         k_res = f"t8-res-{uuid4()}"
         ok_res = await client.post(
             f"{R1_URL}/reservations",
@@ -488,12 +525,33 @@ async def test_8_9_10_idempotency_edge_cases_and_restart() -> None:
             json={"items": [{"sku_id": "A", "qty": 1}]},
         )
         assert ok_res.status_code == 201
+        rep_res = await client.post(
+            f"{R2_URL}/reservations",
+            headers={"Idempotency-Key": k_res},
+            json={"items": [{"sku_id": "A", "qty": 1}]},
+        )
+        assert rep_res.status_code == 201 and rep_res.json() == ok_res.json(), rep_res.text
         bad_res = await client.post(
             f"{R2_URL}/reservations",
             headers={"Idempotency-Key": k_res},
             json={"items": [{"sku_id": "A", "qty": 2}]},
         )
         assert bad_res.status_code == 422, bad_res.text
+
+        # Concurrent duplicate POST /reservations across both replicas -> one reservation executed
+        k_res_conc = f"t8-res-conc-{uuid4()}"
+        cr1, cr2 = await asyncio.gather(
+            client.post(f"{R1_URL}/reservations", headers={"Idempotency-Key": k_res_conc}, json={"items": [{"sku_id": "A", "qty": 1}]}),
+            client.post(f"{R2_URL}/reservations", headers={"Idempotency-Key": k_res_conc}, json={"items": [{"sku_id": "A", "qty": 1}]}),
+        )
+        assert cr1.status_code == 201 and cr2.status_code == 201, (cr1.text, cr2.text)
+        assert cr1.json()["reservation_id"] == cr2.json()["reservation_id"], (cr1.json(), cr2.json())
+        # Release concurrent hold cleanly
+        crel = await client.delete(
+            f"{LB_URL}/reservations/{cr1.json()['reservation_id']}",
+            headers={"Idempotency-Key": f"t8-crel-{uuid4()}"},
+        )
+        assert crel.status_code == 200 and crel.json()["released_units"] == 1
 
         k_chk = f"t8-chk-{uuid4()}"
         ok_chk = await client.post(
@@ -503,12 +561,28 @@ async def test_8_9_10_idempotency_edge_cases_and_restart() -> None:
         )
         assert ok_chk.status_code == 201
         orig_order_id = ok_chk.json()["order_id"]
+        expl_before = (await client.get(f"{LB_URL}/orders/{orig_order_id}/allocation-explanation")).json()
         bad_chk = await client.post(
             f"{R2_URL}/checkout",
             headers={"Idempotency-Key": k_chk},
             json={"items": [{"sku_id": "A", "qty": 3}], "card_token": "always_succeed"},
         )
         assert bad_chk.status_code == 422, bad_chk.text
+
+        # Drain all remaining available stock on W1 via reservation and confirm explanation reads stored DB snapshot
+        drain = await client.post(
+            f"{LB_URL}/reservations",
+            headers={"Idempotency-Key": f"t8-drain-{uuid4()}"},
+            json={"items": [{"sku_id": "A", "qty": 8}]},
+        )
+        assert drain.status_code == 201, drain.text
+        expl_after = (await client.get(f"{LB_URL}/orders/{orig_order_id}/allocation-explanation")).json()
+        assert expl_after == expl_before, f"Explanation mutated instead of reading stored DB snapshot: {expl_before} vs {expl_after}"
+        drel = await client.delete(
+            f"{LB_URL}/reservations/{drain.json()['reservation_id']}",
+            headers={"Idempotency-Key": f"t8-drel-{uuid4()}"},
+        )
+        assert drel.status_code == 200 and drel.json()["released_units"] == 8
 
         # Delete the reservation created above and verify idempotent DELETE replay (no double release)
         del_key = f"t8-del-{uuid4()}"
@@ -826,6 +900,61 @@ async def test_12b_skip_locked_shard_hold_succeeds_without_false_oos() -> None:
     finally:
         await conn2.close()
     await _assert_invariants("Test 12b-2", zero_res=True)
+
+    # Part 3: 3-node contention cascade: W1 locked & consumed, then W2 locked & consumed, while W3 (8 units) stays free.
+    # Checkout for qty=8 MUST keep re-planning past attempt 4 onto W3 -> 201 CONFIRMED (never false 409 Contended).
+    await seed_via_api(
+        LB_URL,
+        {
+            "reset": True,
+            "nodes": [
+                {"node_id": "W1", "node_type": "WAREHOUSE", "lat": 0.0, "lon": 0.0},
+                {"node_id": "W2", "node_type": "WAREHOUSE", "lat": 0.1, "lon": 0.1},
+                {"node_id": "W3", "node_type": "WAREHOUSE", "lat": 0.2, "lon": 0.2},
+            ],
+            "inventory": [
+                {"sku_id": "SKU-LOCK", "node_id": "W1", "on_hand": 10, "safety_stock": 0, "shard_count": 2},
+                {"sku_id": "SKU-LOCK", "node_id": "W2", "on_hand": 10, "safety_stock": 0, "shard_count": 2},
+                {"sku_id": "SKU-LOCK", "node_id": "W3", "on_hand": 8, "safety_stock": 0, "shard_count": 1},
+            ],
+        },
+        DEFAULT_PAYMENT_URL,
+    )
+    ca = await asyncpg.connect(DEFAULT_DB_URL)
+    cb = await asyncpg.connect(DEFAULT_DB_URL)
+    ha, hb = uuid4(), uuid4()
+    try:
+        ta = ca.transaction()
+        tb = cb.transaction()
+        await ta.start()
+        await tb.start()
+        await ca.execute("UPDATE inventory_shards SET available=available-5, reserved=reserved+5 WHERE sku_id='SKU-LOCK' AND node_id='W1' AND shard_id=0")
+        await ca.execute("INSERT INTO reservations (id,status,expires_at) VALUES ($1,'ACTIVE',NOW()+INTERVAL '60s')", ha)
+        await ca.execute("INSERT INTO reservation_lines (reservation_id,sku_id,node_id,shard_id,qty) VALUES ($1,'SKU-LOCK','W1',0,5)", ha)
+        await cb.execute("UPDATE inventory_shards SET available=available-5, reserved=reserved+5 WHERE sku_id='SKU-LOCK' AND node_id='W2' AND shard_id=0")
+        await cb.execute("INSERT INTO reservations (id,status,expires_at) VALUES ($1,'ACTIVE',NOW()+INTERVAL '60s')", hb)
+        await cb.execute("INSERT INTO reservation_lines (reservation_id,sku_id,node_id,shard_id,qty) VALUES ($1,'SKU-LOCK','W2',0,5)", hb)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            req3 = asyncio.create_task(
+                client.post(
+                    f"{LB_URL}/checkout",
+                    headers={"Idempotency-Key": f"t12b-3-{uuid4()}"},
+                    json={"items": [{"sku_id": "SKU-LOCK", "qty": 8}], "customer_lat": 0.0, "customer_lon": 0.0, "card_token": "always_succeed"},
+                )
+            )
+            await asyncio.sleep(0.14)
+            await ta.commit()
+            await asyncio.sleep(0.14)
+            await tb.commit()
+            r3 = await req3
+            assert r3.status_code == 201, f"Expected 201 re-plan onto W3 in 3-node cascade, got {r3.status_code}: {r3.text}"
+            assert {a["node_id"] for a in r3.json()["allocations"]} == {"W3"}, r3.json()
+            await client.delete(f"{LB_URL}/reservations/{ha}", headers={"Idempotency-Key": f"t12b-ra-{uuid4()}"})
+            await client.delete(f"{LB_URL}/reservations/{hb}", headers={"Idempotency-Key": f"t12b-rb-{uuid4()}"})
+    finally:
+        await ca.close()
+        await cb.close()
+    await _assert_invariants("Test 12b-3", zero_res=True)
     print("  PASS Test 12b")
 
 
@@ -1090,7 +1219,7 @@ async def test_15_high_concurrency_multi_sku_no_500_or_deadlock_convoy() -> None
 
 
 async def test_16_sigkill_during_confirm_and_idem_persist() -> None:
-    print("Test 16a: SIGKILL during confirmation (uncommitted TX3) -> rolls back, api-2 confirms cleanly (1 charge)...")
+    print("Test 16a: SIGKILL api-2 during confirmation (uncommitted TX3) -> rolls back, api-1 confirms cleanly (1 charge)...")
     await seed_via_api(
         LB_URL,
         {
@@ -1100,14 +1229,14 @@ async def test_16_sigkill_during_confirm_and_idem_persist() -> None:
         },
         DEFAULT_PAYMENT_URL,
     )
-    api1_cid = _run(["docker", "compose", "ps", "-q", "api-1"])
+    api2_cid = _run(["docker", "compose", "ps", "-q", "api-2"])
     k5 = f"t16a-{uuid4()}"
 
     async def shoot_confirm_pause() -> None:
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
                 await client.post(
-                    f"{R1_URL}/checkout",
+                    f"{R2_URL}/checkout",
                     headers={
                         "Idempotency-Key": k5,
                         "X-Chaos-Pause-During-Confirm-Ms": "4000",
@@ -1144,10 +1273,10 @@ async def test_16_sigkill_during_confirm_and_idem_persist() -> None:
             await asyncio.sleep(0.05)
         assert order_id is not None, "Order never paused inside uncommitted Step 3 confirmation"
 
-        _run(["docker", "kill", "--signal=SIGKILL", api1_cid])
+        _run(["docker", "kill", "--signal=SIGKILL", api2_cid])
         await t
 
-        # Postgres rolled back TX3 on socket drop; api-2 recovers PAYMENT_SUCCEEDED -> CONFIRMED
+        # Postgres rolled back TX3 on socket drop; api-1 recovers PAYMENT_SUCCEEDED -> CONFIRMED
         final_row = None
         for _ in range(30):
             cur = await conn.fetchrow("SELECT status FROM orders WHERE id = $1", order_id)
@@ -1158,14 +1287,14 @@ async def test_16_sigkill_during_confirm_and_idem_persist() -> None:
         assert final_row is not None and final_row["status"] == "CONFIRMED", final_row
     finally:
         await conn.close()
-        _run(["docker", "compose", "start", "api-1"])
-        await _wait_healthy(R1_URL)
+        _run(["docker", "compose", "start", "api-2"])
+        await _wait_healthy(R2_URL)
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         pstats = (await client.get(f"{DEFAULT_PAYMENT_URL}/stats")).json()
         assert pstats["total_attempts"] == 1 and pstats["counts"]["CHARGED"] == 1, pstats
         rep = await client.post(
-            f"{R2_URL}/checkout",
+            f"{R1_URL}/checkout",
             headers={"Idempotency-Key": k5},
             json={"items": [{"sku_id": "A", "qty": 1}], "card_token": "always_succeed"},
         )
@@ -1307,6 +1436,7 @@ async def main() -> None:
     t0 = time.perf_counter()
     await test_1_expired_reservation_checkout()
     await test_2_expiry_vs_checkout_delete_race()
+    await test_2b_multi_round_last_unit_race()
     await test_3_expiry_after_container_restart()
     await test_4_and_5_repeated_reconciliation_and_compensation()
     await test_6_sigkill_payment_pending_before_gateway()
