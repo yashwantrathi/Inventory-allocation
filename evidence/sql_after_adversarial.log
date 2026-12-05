@@ -1,7 +1,7 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
-command: docker compose exec -T postgres psql -U postgres -d inventory (<5-invariant SQL>) + GET /stats
- shard_rows | total_sold | total_reserved | total_available | total_initial_sellable | conservation_ok | no_negatives | bad_shard_rows | safety_breach_count | dup_res_orders | dup_idem_orders | dup_paykey_orders | dup_alloc_rows | pg_confirmed_orders 
-------------+------------+----------------+-----------------+------------------------+-----------------+--------------+----------------+---------------------+----------------+-----------------+-------------------+----------------+---------------------
-          3 |          2 |              0 |               1 |                      3 | t               | t            |              0 |                   0 |              0 |               0 |                 0 |              0 |                   1
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
+command: docker compose exec -T postgres psql -U postgres -d inventory (<per-sku-node 6-invariant SQL>) + GET /stats
+ shard_rows | total_sold | total_reserved | total_available | total_initial_sellable | bad_conservation_pairs | no_negatives | bad_shard_rows | safety_breach_count | bad_alloc_node_pairs | dup_res_orders | dup_idem_orders | dup_paykey_orders | dup_alloc_rows | pg_confirmed_orders 
+------------+------------+----------------+-----------------+------------------------+------------------------+--------------+----------------+---------------------+----------------------+----------------+-----------------+-------------------+----------------+---------------------
+          3 |          2 |              0 |               1 |                      3 |                      0 | t            |              0 |                   0 |                    0 |              0 |               0 |                 0 |              0 |                   1
 (1 row)
 gateway_charged_count=1 gateway_total_attempts=1 dup_gateway_charged_keys=0

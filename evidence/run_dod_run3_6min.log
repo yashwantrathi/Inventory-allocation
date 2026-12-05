@@ -1,0 +1,74 @@
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
+command: .\.venv\Scripts\python.exe -u -m harness.run_dod --kill-service api-1 --post-kill-wait-sec 360
+Seeded {'total_nodes': 205, 'warehouses': 5, 'stores': 200, 'skus': 50, 'total_sellable': 1200}
+Injecting mid-run SIGKILL on api-1 (43c67c184514)...
+Waiting remaining 326.2s to complete full 360s post-SIGKILL soak...
+{
+  "total_checkouts": 5000,
+  "kill_service": "api-1",
+  "post_kill_wait_elapsed_sec": 360.0,
+  "max_in_flight_checkouts": 120,
+  "avg_in_flight_checkouts": 117.9,
+  "abandoned_reservations_mixed": 40,
+  "abandoned_created_count": 40,
+  "abandoned_expired_count": 40,
+  "burst_duration_sec": 29.13,
+  "throughput_rps": 171.6,
+  "latency_ms": {
+    "p50": 401.88,
+    "p95": 1382.74,
+    "p99": 3267.69
+  },
+  "http_status_counts": {
+    "201": 880,
+    "402": 159,
+    "409": 3918,
+    "202": 42,
+    "503": 1
+  },
+  "sigkill_interrupted_sockets": 0,
+  "replayed_keys": 500,
+  "replay_mismatches": 0,
+  "orders_before_replay": 1082,
+  "orders_after_replay": 1082,
+  "charges_before_replay": 1081,
+  "charges_after_replay": 1081,
+  "new_charges_on_replay": 0,
+  "failed_orders_audit": [
+    {
+      "order_id": "3041f97f-8f88-457e-9cb8-e8521ec97f65",
+      "payment_key": "pay-3041f97f-8f88-457e-9cb8-e8521ec97f65",
+      "gateway_state": "NOT_FOUND_404",
+      "res_status": "RELEASED",
+      "alloc_cnt": 0,
+      "payment_error": "charge_never_reached_provider"
+    }
+  ],
+  "unknown_initial_202_count": 42,
+  "unknown_final_breakdown": {
+    "PAYMENT_DECLINED/NOT_CHARGED/RELEASED": 22,
+    "CONFIRMED/CHARGED/CONSUMED": 20
+  },
+  "invariants": {
+    "passed": true,
+    "errors": [],
+    "totals": {
+      "initial_sellable": 1200,
+      "available": 4,
+      "reserved": 0,
+      "sold": 1196,
+      "conservation_ok": true
+    },
+    "orders_by_status": {
+      "FAILED": 1,
+      "CONFIRMED": 900,
+      "PAYMENT_DECLINED": 181
+    },
+    "payment_stats": {
+      "CHARGED": 900,
+      "DECLINED": 154,
+      "NOT_CHARGED": 27,
+      "PENDING": 0
+    }
+  }
+}

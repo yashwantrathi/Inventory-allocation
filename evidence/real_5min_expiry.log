@@ -1,6 +1,6 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
 command: .\.venv\Scripts\python.exe -u -m harness.test_real_5min_expiry
-Created default-TTL reservation 1359292a-3299-4553-beb2-395b112fd678, expires_at=2026-12-05T09:01:56.119820+00:00
+Created default-TTL reservation 7976e1f5-a722-4943-8949-25864aaa376d, expires_at=2026-12-05T10:18:52.084922+00:00
 t=0s: available=7, reserved=3
 t=285.1s: available=7, reserved=3 (still held)
 t=305.1s: status=EXPIRED, available=10, reserved=0

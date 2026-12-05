@@ -1,9 +1,10 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
 command: git ls-files && git status --ignored --short
 .dockerignore
 .env.example
 .gitignore
 DESIGN.md
+DESIGN.pdf
 Dockerfile
 README.md
 app/__init__.py
@@ -20,6 +21,11 @@ app/saga.py
 app/workers.py
 db/schema.sql
 docker-compose.yml
+docs/DESIGN_DETAIL.md
+docs/diagrams/architecture.png
+docs/diagrams/checkout_sequence.png
+docs/diagrams/lock_order.png
+docs/diagrams/saga_state_machine.png
 evidence/adversarial_tests.log
 evidence/benchmark_allocation.log
 evidence/benchmark_hot_sku.log
@@ -32,9 +38,13 @@ evidence/invariants_after_worked_examples.log
 evidence/pytest_unit.log
 evidence/real_5min_expiry.log
 evidence/run_dod.log
+evidence/run_dod_run2_api2.log
+evidence/run_dod_run3_6min.log
 evidence/sql_after_5min_expiry.log
 evidence/sql_after_adversarial.log
 evidence/sql_after_dod.log
+evidence/sql_after_dod_run2.log
+evidence/sql_after_dod_run3.log
 evidence/sql_after_hot_sku.log
 evidence/sql_after_worked_examples.log
 evidence/worked_examples.log
@@ -56,13 +66,11 @@ requirements.txt
 tests/test_core_invariants.py
 tests/test_optimizer.py
 === status ===
-M  DESIGN.md
 M  README.md
 M  evidence/adversarial_tests.log
 M  evidence/benchmark_allocation.log
 M  evidence/benchmark_hot_sku.log
 M  evidence/hygiene_imports.log
-M  evidence/hygiene_ls_files.log
 M  evidence/hygiene_secrets_scan.log
 M  evidence/invariants_after_adversarial.log
 M  evidence/invariants_after_dod.log
@@ -70,14 +78,19 @@ M  evidence/invariants_after_worked_examples.log
 M  evidence/pytest_unit.log
 M  evidence/real_5min_expiry.log
 M  evidence/run_dod.log
+A  evidence/run_dod_run2_api2.log
+A  evidence/run_dod_run3_6min.log
 M  evidence/sql_after_5min_expiry.log
 M  evidence/sql_after_adversarial.log
 M  evidence/sql_after_dod.log
+A  evidence/sql_after_dod_run2.log
+A  evidence/sql_after_dod_run3.log
 M  evidence/sql_after_hot_sku.log
 M  evidence/sql_after_worked_examples.log
 M  evidence/worked_examples.log
 !! .pytest_cache/
 !! .venv/
+!! YashwanthRathi_P1.zip
 !! app/__pycache__/
 !! harness/__pycache__/
 !! tests/__pycache__/

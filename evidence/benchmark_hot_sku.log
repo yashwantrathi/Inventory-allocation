@@ -1,4 +1,4 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
 command: .\.venv\Scripts\python.exe -u -m harness.benchmark_hot_sku
 {
   "reservations": {
@@ -8,12 +8,12 @@ command: .\.venv\Scripts\python.exe -u -m harness.benchmark_hot_sku
       "requests": 1200,
       "concurrency": 120,
       "succeeded": 1200,
-      "elapsed_sec": 7.778,
-      "throughput_rps": 154.3,
+      "elapsed_sec": 11.679,
+      "throughput_rps": 102.8,
       "latency_ms": {
-        "p50": 475.99,
-        "p95": 2439.22,
-        "p99": 3471.77
+        "p50": 612.59,
+        "p95": 4735.49,
+        "p99": 6197.65
       }
     },
     "sharded_k16": {
@@ -22,16 +22,16 @@ command: .\.venv\Scripts\python.exe -u -m harness.benchmark_hot_sku
       "requests": 1200,
       "concurrency": 120,
       "succeeded": 1200,
-      "elapsed_sec": 3.62,
-      "throughput_rps": 331.5,
+      "elapsed_sec": 3.605,
+      "throughput_rps": 332.8,
       "latency_ms": {
-        "p50": 258.03,
-        "p95": 854.6,
-        "p99": 1322.31
+        "p50": 276.27,
+        "p95": 845.84,
+        "p99": 1269.54
       }
     },
-    "throughput_gain_multiplier": 2.15,
-    "p95_reduction_pct": 65.0
+    "throughput_gain_multiplier": 3.24,
+    "p95_reduction_pct": 82.1
   },
   "checkout": {
     "unsharded_k1": {
@@ -40,12 +40,12 @@ command: .\.venv\Scripts\python.exe -u -m harness.benchmark_hot_sku
       "requests": 1200,
       "concurrency": 120,
       "succeeded": 1200,
-      "elapsed_sec": 24.321,
-      "throughput_rps": 49.3,
+      "elapsed_sec": 20.833,
+      "throughput_rps": 57.6,
       "latency_ms": {
-        "p50": 1836.3,
-        "p95": 6310.85,
-        "p99": 8699.89
+        "p50": 1668.75,
+        "p95": 4991.95,
+        "p99": 7074.96
       }
     },
     "sharded_k16": {
@@ -54,15 +54,15 @@ command: .\.venv\Scripts\python.exe -u -m harness.benchmark_hot_sku
       "requests": 1200,
       "concurrency": 120,
       "succeeded": 1200,
-      "elapsed_sec": 10.234,
-      "throughput_rps": 117.3,
+      "elapsed_sec": 7.599,
+      "throughput_rps": 157.9,
       "latency_ms": {
-        "p50": 776.19,
-        "p95": 2297.17,
-        "p99": 3367.84
+        "p50": 626.05,
+        "p95": 1613.23,
+        "p99": 2476.4
       }
     },
-    "throughput_gain_multiplier": 2.38,
-    "p95_reduction_pct": 63.6
+    "throughput_gain_multiplier": 2.74,
+    "p95_reduction_pct": 67.7
   }
 }

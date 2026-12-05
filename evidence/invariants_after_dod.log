@@ -1,24 +1,23 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
 command: .\.venv\Scripts\python.exe -m harness.invariant_checker
 {
   "passed": true,
   "errors": [],
   "totals": {
     "initial_sellable": 1200,
-    "available": 16,
+    "available": 6,
     "reserved": 0,
-    "sold": 1184,
+    "sold": 1194,
     "conservation_ok": true
   },
   "orders_by_status": {
-    "FAILED": 5,
-    "CONFIRMED": 900,
-    "PAYMENT_DECLINED": 185
+    "CONFIRMED": 906,
+    "PAYMENT_DECLINED": 164
   },
   "payment_stats": {
-    "CHARGED": 900,
-    "DECLINED": 150,
-    "NOT_CHARGED": 35,
+    "CHARGED": 906,
+    "DECLINED": 141,
+    "NOT_CHARGED": 23,
     "PENDING": 0
   }
 }

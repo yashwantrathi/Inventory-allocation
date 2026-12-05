@@ -1,51 +1,61 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
-command: .\.venv\Scripts\python.exe -u -m harness.run_dod
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
+command: .\.venv\Scripts\python.exe -u -m harness.run_dod --kill-service api-1
 Seeded {'total_nodes': 205, 'warehouses': 5, 'stores': 200, 'skus': 50, 'total_sellable': 1200}
-Injecting mid-run SIGKILL on api-1 (ac8145453c8c)...
+Injecting mid-run SIGKILL on api-1 (43c67c184514)...
 {
   "total_checkouts": 5000,
+  "kill_service": "api-1",
+  "post_kill_wait_elapsed_sec": 40.03,
+  "max_in_flight_checkouts": 120,
+  "avg_in_flight_checkouts": 117.1,
   "abandoned_reservations_mixed": 40,
-  "burst_duration_sec": 29.64,
-  "throughput_rps": 168.7,
+  "abandoned_created_count": 40,
+  "abandoned_expired_count": 40,
+  "burst_duration_sec": 34.02,
+  "throughput_rps": 147.0,
   "latency_ms": {
-    "p50": 405.15,
-    "p95": 1489.62,
-    "p99": 10135.23
+    "p50": 506.15,
+    "p95": 2252.68,
+    "p99": 3391.9
   },
   "http_status_counts": {
-    "402": 153,
-    "201": 875,
-    "409": 3910,
-    "202": 57,
-    "503": 5
+    "402": 142,
+    "201": 879,
+    "409": 3930,
+    "202": 49
   },
   "sigkill_interrupted_sockets": 0,
   "replayed_keys": 500,
   "replay_mismatches": 0,
-  "orders_before_replay": 1090,
-  "orders_after_replay": 1090,
-  "charges_before_replay": 1085,
-  "charges_after_replay": 1085,
+  "orders_before_replay": 1070,
+  "orders_after_replay": 1070,
+  "charges_before_replay": 1070,
+  "charges_after_replay": 1070,
   "new_charges_on_replay": 0,
+  "failed_orders_audit": [],
+  "unknown_initial_202_count": 49,
+  "unknown_final_breakdown": {
+    "PAYMENT_DECLINED/NOT_CHARGED/RELEASED": 22,
+    "CONFIRMED/CHARGED/CONSUMED": 27
+  },
   "invariants": {
     "passed": true,
     "errors": [],
     "totals": {
       "initial_sellable": 1200,
-      "available": 16,
+      "available": 6,
       "reserved": 0,
-      "sold": 1184,
+      "sold": 1194,
       "conservation_ok": true
     },
     "orders_by_status": {
-      "FAILED": 5,
-      "CONFIRMED": 900,
-      "PAYMENT_DECLINED": 185
+      "CONFIRMED": 906,
+      "PAYMENT_DECLINED": 164
     },
     "payment_stats": {
-      "CHARGED": 900,
-      "DECLINED": 150,
-      "NOT_CHARGED": 35,
+      "CHARGED": 906,
+      "DECLINED": 141,
+      "NOT_CHARGED": 23,
       "PENDING": 0
     }
   }

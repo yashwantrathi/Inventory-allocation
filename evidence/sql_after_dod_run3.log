@@ -1,0 +1,7 @@
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
+command: docker compose exec -T postgres psql -U postgres -d inventory (<per-sku-node 6-invariant SQL>) + GET /stats
+ shard_rows | total_sold | total_reserved | total_available | total_initial_sellable | bad_conservation_pairs | no_negatives | bad_shard_rows | safety_breach_count | bad_alloc_node_pairs | dup_res_orders | dup_idem_orders | dup_paykey_orders | dup_alloc_rows | pg_confirmed_orders 
+------------+------------+----------------+-----------------+------------------------+------------------------+--------------+----------------+---------------------+----------------------+----------------+-----------------+-------------------+----------------+---------------------
+       2512 |       1196 |              0 |               4 |                   1200 |                      0 | t            |              0 |                   0 |                    0 |              0 |               0 |                 0 |              0 |                 900
+(1 row)
+gateway_charged_count=900 gateway_total_attempts=1081 dup_gateway_charged_keys=0

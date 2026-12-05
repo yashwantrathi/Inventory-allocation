@@ -1,4 +1,4 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
 command: .\.venv\Scripts\python.exe -u -m harness.benchmark_allocation
 {
   "feasible_carts_evaluated": 200,
@@ -11,8 +11,8 @@ command: .\.venv\Scripts\python.exe -u -m harness.benchmark_allocation
   "greedy_avg_distance_km": 46.17,
   "optimizer_avg_distance_km": 36.61,
   "solve_time_ms": {
-    "p50": 0.054,
-    "p95": 0.327,
-    "max": 0.814
+    "p50": 0.063,
+    "p95": 0.377,
+    "max": 0.546
   }
 }

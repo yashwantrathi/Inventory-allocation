@@ -1,4 +1,4 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
 command: .\.venv\Scripts\python.exe -u -m harness.run_worked_examples
 Running WE-1: Hold and expiry without API call...
   PASS WE-1
@@ -17,4 +17,4 @@ Running WE-7: Concurrent in-flight Idempotency-Key coalescing...
 Running WE-8: SIGKILL replica mid-saga after payment succeeds...
   PASS WE-8
 
-ALL 8 WORKED EXAMPLES PASSED in 21.20s
+ALL 8 WORKED EXAMPLES PASSED in 24.22s

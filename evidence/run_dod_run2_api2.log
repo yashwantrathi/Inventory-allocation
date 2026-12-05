@@ -1,0 +1,82 @@
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
+command: .\.venv\Scripts\python.exe -u -m harness.run_dod --kill-service api-2
+Seeded {'total_nodes': 205, 'warehouses': 5, 'stores': 200, 'skus': 50, 'total_sellable': 1200}
+Injecting mid-run SIGKILL on api-2 (e6ac8ba0b21a)...
+{
+  "total_checkouts": 5000,
+  "kill_service": "api-2",
+  "post_kill_wait_elapsed_sec": 33.78,
+  "max_in_flight_checkouts": 120,
+  "avg_in_flight_checkouts": 117.9,
+  "abandoned_reservations_mixed": 40,
+  "abandoned_created_count": 40,
+  "abandoned_expired_count": 40,
+  "burst_duration_sec": 29.44,
+  "throughput_rps": 169.8,
+  "latency_ms": {
+    "p50": 383.12,
+    "p95": 1409.27,
+    "p99": 10381.19
+  },
+  "http_status_counts": {
+    "201": 875,
+    "402": 184,
+    "502": 12,
+    "202": 43,
+    "409": 3885,
+    "503": 1
+  },
+  "sigkill_interrupted_sockets": 0,
+  "replayed_keys": 500,
+  "replay_mismatches": 0,
+  "orders_before_replay": 1110,
+  "orders_after_replay": 1110,
+  "charges_before_replay": 1108,
+  "charges_after_replay": 1108,
+  "new_charges_on_replay": 0,
+  "failed_orders_audit": [
+    {
+      "order_id": "024a86a9-dc41-4c1a-ba75-987c82b2c9e9",
+      "payment_key": "pay-024a86a9-dc41-4c1a-ba75-987c82b2c9e9",
+      "gateway_state": "NOT_FOUND_404",
+      "res_status": "RELEASED",
+      "alloc_cnt": 0,
+      "payment_error": "charge_never_reached_provider"
+    },
+    {
+      "order_id": "62ce501c-4e4f-4c2c-bd23-5dfc5ec96498",
+      "payment_key": "pay-62ce501c-4e4f-4c2c-bd23-5dfc5ec96498",
+      "gateway_state": "NOT_FOUND_404",
+      "res_status": "RELEASED",
+      "alloc_cnt": 0,
+      "payment_error": "charge_never_reached_provider"
+    }
+  ],
+  "unknown_initial_202_count": 43,
+  "unknown_final_breakdown": {
+    "PAYMENT_DECLINED/NOT_CHARGED/RELEASED": 17,
+    "CONFIRMED/CHARGED/CONSUMED": 26
+  },
+  "invariants": {
+    "passed": true,
+    "errors": [],
+    "totals": {
+      "initial_sellable": 1200,
+      "available": 5,
+      "reserved": 0,
+      "sold": 1195,
+      "conservation_ok": true
+    },
+    "orders_by_status": {
+      "FAILED": 2,
+      "CONFIRMED": 905,
+      "PAYMENT_DECLINED": 203
+    },
+    "payment_stats": {
+      "CHARGED": 905,
+      "DECLINED": 182,
+      "NOT_CHARGED": 21,
+      "PENDING": 0
+    }
+  }
+}

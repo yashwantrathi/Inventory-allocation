@@ -1,9 +1,9 @@
-git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+git_head: be0bf5ff6e2595c4940587f1c6d19e7712880eee
 command: .\.venv\Scripts\python.exe -m pytest -v
 ============================= test session starts =============================
-platform win32 -- Python 3.10.11, pytest-8.3.4, pluggy-1.7.0 -- C:\Users\yashw\Desktop\YASHWANTHRATHI_P1\.venv\Scripts\python.exe
+platform win32 -- Python 3.10.11, pytest-8.3.4, pluggy-1.7.0 -- C:\Users\yashw\AppData\Local\Temp\phase4_verify\YashwanthRathi_P1\.venv\Scripts\python.exe
 cachedir: .pytest_cache
-rootdir: C:\Users\yashw\Desktop\YASHWANTHRATHI_P1
+rootdir: C:\Users\yashw\AppData\Local\Temp\phase4_verify\YashwanthRathi_P1
 configfile: pytest.ini
 testpaths: tests
 plugins: anyio-4.16.0, asyncio-0.25.0
@@ -27,4 +27,4 @@ tests/test_optimizer.py::test_normalize_demand_and_haversine PASSED      [ 87%]
 tests/test_optimizer.py::test_dominance_pruning_does_not_prune_needed_split_pair PASSED [ 93%]
 tests/test_optimizer.py::test_exhaustive_brute_force_equivalence_on_random_instances PASSED [100%]
 
-============================= 16 passed in 0.82s ==============================
+============================= 16 passed in 3.59s ==============================
