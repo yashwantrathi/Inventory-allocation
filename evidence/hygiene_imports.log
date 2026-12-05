@@ -1,5 +1,5 @@
+git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+command: python AST third-party import audit
 {'app': ['aiohttp', 'asyncpg', 'fastapi', 'pydantic', 'pydantic_settings'], 'harness': ['aiohttp', 'asyncpg', 'fastapi', 'httpx', 'pydantic'], 'tests': ['pytest']}
-
 requirements.txt: ['fastapi==0.115.6', 'uvicorn[standard]==0.32.1', 'asyncpg==0.30.0', 'aiohttp==3.11.11', 'httpx==0.28.1', 'pydantic==2.10.3', 'pydantic-settings==2.7.0', 'pytest==8.3.4', 'pytest-asyncio==0.25.0']
-
 mock_payment/requirements.txt: ['fastapi==0.115.6', 'uvicorn[standard]==0.32.1', 'pydantic==2.10.3']

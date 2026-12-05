@@ -1,187 +1,83 @@
+git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+command: git ls-files && git status --ignored --short
 .dockerignore
-
+.env.example
 .gitignore
-
 DESIGN.md
-
 Dockerfile
-
 README.md
-
 app/__init__.py
-
 app/config.py
-
 app/db.py
-
 app/idempotency.py
-
 app/inventory.py
-
 app/main.py
-
 app/models.py
-
 app/optimizer.py
-
 app/payment_client.py
-
 app/routes.py
-
 app/saga.py
-
 app/workers.py
-
 db/schema.sql
-
 docker-compose.yml
-
 evidence/adversarial_tests.log
-
 evidence/benchmark_allocation.log
-
 evidence/benchmark_hot_sku.log
-
 evidence/hygiene_imports.log
-
 evidence/hygiene_ls_files.log
-
 evidence/hygiene_secrets_scan.log
-
 evidence/invariants_after_adversarial.log
-
 evidence/invariants_after_dod.log
-
 evidence/invariants_after_worked_examples.log
-
 evidence/pytest_unit.log
-
 evidence/real_5min_expiry.log
-
 evidence/run_dod.log
-
 evidence/sql_after_5min_expiry.log
-
 evidence/sql_after_adversarial.log
-
 evidence/sql_after_dod.log
-
 evidence/sql_after_hot_sku.log
-
 evidence/sql_after_worked_examples.log
-
 evidence/worked_examples.log
-
 harness/__init__.py
-
 harness/benchmark_allocation.py
-
 harness/benchmark_hot_sku.py
-
 harness/generator.py
-
 harness/invariant_checker.py
-
 harness/mock_payment/Dockerfile
-
 harness/mock_payment/requirements.txt
-
 harness/mock_payment/server.py
-
 harness/run_adversarial_tests.py
-
 harness/run_dod.py
-
 harness/run_worked_examples.py
-
 harness/test_real_5min_expiry.py
-
 nginx/nginx.conf
-
 pytest.ini
-
 requirements.txt
-
 tests/test_core_invariants.py
-
 tests/test_optimizer.py
-
-M  .dockerignore
-
-M  .gitignore
-
+=== status ===
 M  DESIGN.md
-
-M  Dockerfile
-
 M  README.md
-
-M  app/db.py
-
-M  app/inventory.py
-
-M  app/routes.py
-
-M  app/saga.py
-
-M  app/workers.py
-
-A  evidence/adversarial_tests.log
-
-A  evidence/benchmark_allocation.log
-
-A  evidence/benchmark_hot_sku.log
-
-A  evidence/hygiene_imports.log
-
-AM evidence/hygiene_ls_files.log
-
-A  evidence/hygiene_secrets_scan.log
-
-A  evidence/invariants_after_adversarial.log
-
-A  evidence/invariants_after_dod.log
-
-A  evidence/invariants_after_worked_examples.log
-
-A  evidence/pytest_unit.log
-
-A  evidence/real_5min_expiry.log
-
-A  evidence/run_dod.log
-
-A  evidence/sql_after_5min_expiry.log
-
-A  evidence/sql_after_adversarial.log
-
-A  evidence/sql_after_dod.log
-
-A  evidence/sql_after_hot_sku.log
-
-A  evidence/sql_after_worked_examples.log
-
-A  evidence/worked_examples.log
-
-M  harness/invariant_checker.py
-
-M  harness/run_adversarial_tests.py
-
-M  harness/run_dod.py
-
-A  harness/test_real_5min_expiry.py
-
-M  nginx/nginx.conf
-
-M  tests/test_core_invariants.py
-
-M  tests/test_optimizer.py
-
+M  evidence/adversarial_tests.log
+M  evidence/benchmark_allocation.log
+M  evidence/benchmark_hot_sku.log
+M  evidence/hygiene_imports.log
+M  evidence/hygiene_ls_files.log
+M  evidence/hygiene_secrets_scan.log
+M  evidence/invariants_after_adversarial.log
+M  evidence/invariants_after_dod.log
+M  evidence/invariants_after_worked_examples.log
+M  evidence/pytest_unit.log
+M  evidence/real_5min_expiry.log
+M  evidence/run_dod.log
+M  evidence/sql_after_5min_expiry.log
+M  evidence/sql_after_adversarial.log
+M  evidence/sql_after_dod.log
+M  evidence/sql_after_hot_sku.log
+M  evidence/sql_after_worked_examples.log
+M  evidence/worked_examples.log
 !! .pytest_cache/
-
 !! .venv/
-
 !! app/__pycache__/
-
 !! harness/__pycache__/
-
 !! tests/__pycache__/

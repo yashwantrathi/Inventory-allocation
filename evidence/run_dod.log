@@ -1,93 +1,52 @@
+git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+command: .\.venv\Scripts\python.exe -u -m harness.run_dod
 Seeded {'total_nodes': 205, 'warehouses': 5, 'stores': 200, 'skus': 50, 'total_sellable': 1200}
-
-Injecting mid-run SIGKILL on api-1 (cb2ad53a8541)...
-
+Injecting mid-run SIGKILL on api-1 (ac8145453c8c)...
 {
-
   "total_checkouts": 5000,
-
   "abandoned_reservations_mixed": 40,
-
-  "burst_duration_sec": 25.16,
-
-  "throughput_rps": 198.7,
-
+  "burst_duration_sec": 29.64,
+  "throughput_rps": 168.7,
   "latency_ms": {
-
-    "p50": 374.2,
-
-    "p95": 1278.12,
-
-    "p99": 2346.56
-
+    "p50": 405.15,
+    "p95": 1489.62,
+    "p99": 10135.23
   },
-
   "http_status_counts": {
-
-    "402": 149,
-
-    "201": 869,
-
-    "409": 3921,
-
-    "202": 59,
-
-    "503": 2
-
+    "402": 153,
+    "201": 875,
+    "409": 3910,
+    "202": 57,
+    "503": 5
   },
-
   "sigkill_interrupted_sockets": 0,
-
   "replayed_keys": 500,
-
   "replay_mismatches": 0,
-
-  "orders_before_replay": 1079,
-
-  "orders_after_replay": 1079,
-
+  "orders_before_replay": 1090,
+  "orders_after_replay": 1090,
+  "charges_before_replay": 1085,
+  "charges_after_replay": 1085,
+  "new_charges_on_replay": 0,
   "invariants": {
-
     "passed": true,
-
     "errors": [],
-
     "totals": {
-
       "initial_sellable": 1200,
-
-      "available": 8,
-
+      "available": 16,
       "reserved": 0,
-
-      "sold": 1192,
-
+      "sold": 1184,
       "conservation_ok": true
-
     },
-
     "orders_by_status": {
-
-      "FAILED": 2,
-
-      "CONFIRMED": 902,
-
-      "PAYMENT_DECLINED": 175
-
+      "FAILED": 5,
+      "CONFIRMED": 900,
+      "PAYMENT_DECLINED": 185
     },
-
     "payment_stats": {
-
-      "CHARGED": 902,
-
-      "DECLINED": 146,
-
-      "NOT_CHARGED": 29,
-
+      "CHARGED": 900,
+      "DECLINED": 150,
+      "NOT_CHARGED": 35,
       "PENDING": 0
-
     }
-
   }
-
 }

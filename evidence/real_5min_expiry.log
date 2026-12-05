@@ -1,51 +1,28 @@
-Created default-TTL reservation ec8589f2-682c-4e19-9a46-2e5205af5313, expires_at=2026-12-05T08:13:22.957549+00:00
-
+git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+command: .\.venv\Scripts\python.exe -u -m harness.test_real_5min_expiry
+Created default-TTL reservation 1359292a-3299-4553-beb2-395b112fd678, expires_at=2026-12-05T09:01:56.119820+00:00
 t=0s: available=7, reserved=3
-
 t=285.1s: available=7, reserved=3 (still held)
-
 t=305.1s: status=EXPIRED, available=10, reserved=0
-
 {
-
   "real_5min_expiry_passed": true,
-
   "elapsed_sec": 305.09,
-
   "invariants": {
-
     "passed": true,
-
     "errors": [],
-
     "totals": {
-
       "initial_sellable": 10,
-
       "available": 10,
-
       "reserved": 0,
-
       "sold": 0,
-
       "conservation_ok": true
-
     },
-
     "orders_by_status": {},
-
     "payment_stats": {
-
       "CHARGED": 0,
-
       "DECLINED": 0,
-
       "NOT_CHARGED": 0,
-
       "PENDING": 0
-
     }
-
   }
-
 }

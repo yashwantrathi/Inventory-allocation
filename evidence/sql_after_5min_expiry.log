@@ -1,7 +1,7 @@
- shard_rows | total_sold | total_reserved | total_available | total_initial_sellable | conservation_ok | no_negatives | bad_shard_rows | safety_breach_count 
-
-------------+------------+----------------+-----------------+------------------------+-----------------+--------------+----------------+---------------------
-
-          4 |          0 |              0 |              10 |                     10 | t               | t            |              0 |                   0
-
+git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+command: docker compose exec -T postgres psql -U postgres -d inventory (<5-invariant SQL>) + GET /stats
+ shard_rows | total_sold | total_reserved | total_available | total_initial_sellable | conservation_ok | no_negatives | bad_shard_rows | safety_breach_count | dup_res_orders | dup_idem_orders | dup_paykey_orders | dup_alloc_rows | pg_confirmed_orders 
+------------+------------+----------------+-----------------+------------------------+-----------------+--------------+----------------+---------------------+----------------+-----------------+-------------------+----------------+---------------------
+          4 |          0 |              0 |              10 |                     10 | t               | t            |              0 |                   0 |              0 |               0 |                 0 |              0 |                   0
 (1 row)
+gateway_charged_count=0 gateway_total_attempts=0 dup_gateway_charged_keys=0

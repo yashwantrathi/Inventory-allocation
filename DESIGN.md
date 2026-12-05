@@ -100,9 +100,10 @@ flowchart TD
 4. **Background Workers (running on all replicas via `FOR UPDATE SKIP LOCKED`)**:
    - **Expiry Reaper** (every 1 s): expires `ACTIVE` reservations where `expires_at <= NOW()`, restoring `reserved -> available` without any API call.
    - **Payment Reconciler** (every 1 s): polls `GET /charges/{payment_idempotency_key}` with bounded backoff for `PAYMENT_UNKNOWN` orders; confirms on `CHARGED`, compensates `PAYMENT_DECLINED` on explicit `DECLINED`/`NOT_CHARGED`, compensates `FAILED` on `404 NOT_FOUND`, and retains `PAYMENT_UNKNOWN` across `PENDING`/`UNREACHABLE` responses. If `reconcile_attempts >= max_reconcile_attempts` (`30`) and payment status remains unverified (`PENDING`/`UNREACHABLE`), the reconciler **never claims failure or releases stock unverified**—it flags `unverified_manual_review:*` and slows polling to every `60 s` while retaining the `reserved` hold until the gateway recovers or an operator intervenes.
-   - **Crash Recovery** (every 1 s): claims `PAYMENT_PENDING` / `PAYMENT_SUCCEEDED` sagas with `lease_expires_at < NOW()`:
+   - **Crash Recovery** (every 1 s): claims `PAYMENT_PENDING` / `PAYMENT_SUCCEEDED` sagas with `lease_expires_at < NOW()`, and also resolves expired `IN_PROGRESS` `idempotency_keys` rows whose linked order is already terminal/`PAYMENT_UNKNOWN`:
      - `PAYMENT_SUCCEEDED` -> completes Step 3 (`CONFIRMED`) and resolves `idempotency_keys`.
      - `PAYMENT_PENDING` -> queries `GET /charges/{payment_idempotency_key}`: `CHARGED` completes Step 3 (`CONFIRMED`); explicit `DECLINED`/`NOT_CHARGED` compensates as `PAYMENT_DECLINED`; `404 NOT_FOUND` (crashed before gateway received charge) compensates as `FAILED`; `PENDING`/`UNREACHABLE` transitions to `PAYMENT_UNKNOWN` keeping stock `reserved` (never treating an unreachable gateway as a decline).
+     - Expired dangling `idempotency_keys` (`status = 'IN_PROGRESS'`, `lease_expires_at < NOW()`, order terminal or `PAYMENT_UNKNOWN`) -> backfills exact terminal HTTP status/body via `finish_idempotency_if_pending` so concurrent waiters and replays return identical payloads (`0` new orders/charges).
 
 ### Saga State Machine
 
@@ -179,7 +180,7 @@ sequenceDiagram
   1. **Single-node fast path** ($O(N \cdot m)$): selects minimum-distance node covering all $m$ cart SKUs when one exists.
   2. **Sound dominance pruning**: node $A$ prunes node $B$ only when $d_A \le d_B$ and $A$ alone satisfies full `demand[s]` for every SKU $s$ stocked at $B$ (so multi-node quantity splits are never pruned).
   3. **Warm-start upper bound**: computed from nearest-line greedy and max-coverage greedy.
-  4. **Branch-and-Bound search**: branches on the Minimum-Remaining-Values (MRV) SKU, prunes via count and quantity lower bounds, and enforces a strict budget of **`5,000` visited search nodes / `20 ms` CPU time** (`BOUNDED_BEST` fallback to best incumbent if hit). Worst-case time per call is strictly $O(1)$ bounded (`<= 20 ms`); observed p95 across 200 multi-SKU carts is `0.297 ms`.
+  4. **Branch-and-Bound search**: branches on the Minimum-Remaining-Values (MRV) SKU, prunes via count and quantity lower bounds, and enforces a strict budget of **`5,000` visited search nodes / `20 ms` CPU time** (`BOUNDED_BEST` fallback to best incumbent if hit). Worst-case time per call is strictly $O(1)$ bounded (`<= 20 ms`); observed p95 across 200 multi-SKU carts is `0.327 ms` (`max = 0.814 ms`).
 
 ---
 

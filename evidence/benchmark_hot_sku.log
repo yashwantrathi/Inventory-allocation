@@ -1,131 +1,68 @@
+git_head: 8d55c5a265c249de05b0cf80294afcdb1ac04ca8
+command: .\.venv\Scripts\python.exe -u -m harness.benchmark_hot_sku
 {
-
   "reservations": {
-
     "unsharded_k1": {
-
       "endpoint": "/reservations",
-
       "shard_count": 1,
-
       "requests": 1200,
-
       "concurrency": 120,
-
       "succeeded": 1200,
-
-      "elapsed_sec": 18.419,
-
-      "throughput_rps": 65.2,
-
+      "elapsed_sec": 7.778,
+      "throughput_rps": 154.3,
       "latency_ms": {
-
-        "p50": 1196.78,
-
-        "p95": 5335.07,
-
-        "p99": 7685.04
-
+        "p50": 475.99,
+        "p95": 2439.22,
+        "p99": 3471.77
       }
-
     },
-
     "sharded_k16": {
-
       "endpoint": "/reservations",
-
       "shard_count": 16,
-
       "requests": 1200,
-
       "concurrency": 120,
-
       "succeeded": 1200,
-
-      "elapsed_sec": 4.047,
-
-      "throughput_rps": 296.5,
-
+      "elapsed_sec": 3.62,
+      "throughput_rps": 331.5,
       "latency_ms": {
-
-        "p50": 275.32,
-
-        "p95": 940.91,
-
-        "p99": 1416.15
-
+        "p50": 258.03,
+        "p95": 854.6,
+        "p99": 1322.31
       }
-
     },
-
-    "throughput_gain_multiplier": 4.55,
-
-    "p95_reduction_pct": 82.4
-
+    "throughput_gain_multiplier": 2.15,
+    "p95_reduction_pct": 65.0
   },
-
   "checkout": {
-
     "unsharded_k1": {
-
       "endpoint": "/checkout",
-
       "shard_count": 1,
-
       "requests": 1200,
-
       "concurrency": 120,
-
       "succeeded": 1200,
-
-      "elapsed_sec": 22.942,
-
-      "throughput_rps": 52.3,
-
+      "elapsed_sec": 24.321,
+      "throughput_rps": 49.3,
       "latency_ms": {
-
-        "p50": 1795.29,
-
-        "p95": 5418.91,
-
-        "p99": 8443.62
-
+        "p50": 1836.3,
+        "p95": 6310.85,
+        "p99": 8699.89
       }
-
     },
-
     "sharded_k16": {
-
       "endpoint": "/checkout",
-
       "shard_count": 16,
-
       "requests": 1200,
-
       "concurrency": 120,
-
       "succeeded": 1200,
-
-      "elapsed_sec": 8.479,
-
-      "throughput_rps": 141.5,
-
+      "elapsed_sec": 10.234,
+      "throughput_rps": 117.3,
       "latency_ms": {
-
-        "p50": 665.57,
-
-        "p95": 1835.93,
-
-        "p99": 2521.5
-
+        "p50": 776.19,
+        "p95": 2297.17,
+        "p99": 3367.84
       }
-
     },
-
-    "throughput_gain_multiplier": 2.71,
-
-    "p95_reduction_pct": 66.1
-
+    "throughput_gain_multiplier": 2.38,
+    "p95_reduction_pct": 63.6
   }
-
 }

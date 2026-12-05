@@ -25,7 +25,7 @@ See [DESIGN.md](./DESIGN.md) for the component diagram, data model, consistency 
 - **Level 2 & Level 3 Extensions**:
   - Strictly beats greedy split-shipment rate (`34.0%` vs `98.5%` on 200 multi-SKU carts).
   - Survives `SIGKILL` across all 6 crash points (`PAYMENT_PENDING` pre-gateway, post-gateway, `PAYMENT_UNKNOWN`, `PAYMENT_SUCCEEDED`, mid-Step-3 confirmation, and mid-idempotency persistence) with zero leaked reservations.
-  - Hot-SKU sharded counters (`4.55x` `/reservations` and `2.71x` `/checkout` throughput gain).
+  - Hot-SKU sharded counters (`2.15x` `/reservations` and `2.38x` `/checkout` throughput gain).
   - Allocation Explanation API (`GET /orders/{order_id}/allocation-explanation` and `POST /allocations/plan`).
 
 ---
@@ -106,7 +106,7 @@ python -m venv .venv
 # 4. Allocation split-shipment benchmark vs greedy (expected: ~34% vs ~98.5% split rate)
 .\.venv\Scripts\python.exe -m harness.benchmark_allocation
 
-# 5. Hot-SKU sharding benchmark K=1 vs K=16 (expected: >2.4x throughput gain)
+# 5. Hot-SKU sharding benchmark K=1 vs K=16 (expected: >2.0x throughput gain)
 .\.venv\Scripts\python.exe -m harness.benchmark_hot_sku
 
 # 6. Full Definition-of-Done chaos run: 5,000 checkouts + 40 abandoned holds + SIGKILL + 500 replays
@@ -184,22 +184,26 @@ curl.exe http://127.0.0.1:8000/inventory
 
 ## Verified Test & Benchmark Results
 
-All numbers below were measured directly against the running 5-container Docker Compose stack:
+All numbers below were measured directly against the running 5-container Docker Compose stack at code baseline `8d55c5a` (saved under `evidence/*.log`):
 
-- **Unit & Brute-Force Proof Tests (`pytest -v`)**: `14/14` passed (`0.69s`), including exhaustive $2^N$ brute-force equivalence across 600 randomized instances, `CheckoutRequest` mutual-exclusivity validation, and terminal/manual-review HTTP status mapping.
-- **8 Worked Examples (`python -m harness.run_worked_examples`)**: `8/8` passed in `20.88s`.
-- **15 Adversarial Edge/Chaos Tests (`python -m harness.run_adversarial_tests`)**: `15/15` passed in `76.05s` (expired checkout `409`, expiry vs checkout/delete race, expiry after container restart, repeated reconciliation/compensation idempotency, `SIGKILL` during `PAYMENT_PENDING` before gateway -> `FAILED`, post-gateway -> `CONFIRMED` with 1 charge, under `503` unreachable -> `PAYMENT_UNKNOWN` retaining stock then `CONFIRMED`, unverified `max_reconcile_attempts` (`503` & `PENDING`) retaining `PAYMENT_UNKNOWN` manual review, multi-shard split fallback `qty=10` across `16` single-unit shards, concurrent in-flight waiter surviving `api-1` `SIGKILL`, stale saga lease wakeup never charging or `500`, high-concurrency multi-SKU hot-shard stress `{201: 40, 409: 120}` with zero `500`/convoy, `DELETE /reservations/{id}` replay + `POST /allocations/plan`, `422` payload mismatch, `400` missing keys, and idempotency persistence across restarts).
+- **Unit & Brute-Force Proof Tests (`pytest -v`)**: `16/16` passed (`0.82s`), including exhaustive $2^N$ brute-force equivalence across 600 randomized instances, `CheckoutRequest` mutual-exclusivity validation, `BOUNDED_BEST` wall-clock timeout behavior, deterministic `payment_key` formatting, and terminal/manual-review HTTP status mapping.
+- **8 Worked Examples (`python -m harness.run_worked_examples`)**: `8/8` passed in `21.20s` (conservation & payment parity verified via `invariant_checker` and direct SQL).
+- **Adversarial Edge/Chaos Suite (`python -m harness.run_adversarial_tests`, Tests 1–17 / 19 checks)**: `ALL PASSED` in `116.96s`:
+  - Expiry on checkout (`409 RESERVATION_EXPIRED`, `0` charges), expiry vs checkout/delete races, and expiry across replica restarts.
+  - Unverified `PAYMENT_UNKNOWN` past `max_reconcile_attempts=30` (`503 UNREACHABLE` and `PENDING`) retaining `PAYMENT_UNKNOWN` + `unverified_manual_review:*` + `reserved=1` even across `expiry_reaper` sweeps; plus `PAYMENT_UNKNOWN -> FAILED` on `404`.
+  - Real `SIGKILL` (`docker kill --signal=SIGKILL`) across **all 6 saga crash points**: `PAYMENT_PENDING` pre-gateway -> `FAILED` (`0` charges), post-gateway -> `CONFIRMED` (`1` charge), gateway `503` & mid-`PAYMENT_UNKNOWN` -> `CONFIRMED`, `PAYMENT_SUCCEEDED` pre-Step-3, mid-confirmation uncommitted TX3 rollback -> `CONFIRMED`, and mid-idempotency persistence -> `COMPLETED` (`201` duplicate return).
+  - Locked-shard `SKIP LOCKED` recovery & backup node re-plan (`Test 12b`, zero false `409`), deterministic `payment_key` proof (`Test 12c`), `Test 14` stale-lease wakeup (`503`/`201`, zero `500`), `Test 15` 80-way hot-shard contention (`{201: 40, 409: 120}`, `sold = 80/80`, `false_409 = 0`, `deadlocks_handled = 0`), `Test 17` Step 3 `SAVEPOINT` consolidation rebalance, `422` mismatch, `400` missing key, pre-order `order_id IS NULL` lease theft, `DELETE /reservations/{id}` replay, and `POST /allocations/plan`.
 - **5,000-Checkout DoD Chaos Run (`python -m harness.run_dod`)**:
-  - `5,000` concurrent checkouts + `40` abandoned holds across `50` SKUs & `205` nodes (`1,200` initial sellable units) at `198.7 req/s` (`p50 = 374.2 ms`, `p95 = 1,278.12 ms`, `p99 = 2,346.56 ms`), with `api-1` killed mid-burst via `SIGKILL`.
-  - Responses: `869` × `201`, `59` × `202` (`PAYMENT_UNKNOWN`), `149` × `402` (`PAYMENT_DECLINED`), `3,921` × `409` (`OUT_OF_STOCK`), `2` × `503` (`FAILED` pre-gateway crash recovery), **`0` × `500`**, **`0` × `502`**, **`0` interrupted sockets**.
-  - `500/500` random `Idempotency-Key` replays returned identical status codes & payloads (`orders_before_replay == orders_after_replay == 1,079`).
-  - Final invariants: `902 CONFIRMED == 902 CHARGED` at gateway, `175 PAYMENT_DECLINED` (`146 DECLINED + 29 NOT_CHARGED`), `2 FAILED`, **`1,192 sold + 0 reserved + 8 available = 1,200 initial_sellable`**, zero safety-stock violations.
+  - `5,000` concurrent checkouts + `40` abandoned holds across `50` SKUs & `205` nodes (`1,200` initial sellable units) at `168.7 req/s` (`p50 = 405.15 ms`, `p95 = 1,489.62 ms`, `p99 = 10,135.23 ms`), with `api-1` killed mid-burst via `SIGKILL`.
+  - Responses: `875` × `201`, `57` × `202` (`PAYMENT_UNKNOWN`), `153` × `402` (`PAYMENT_DECLINED`), `3,910` × `409` (`OUT_OF_STOCK`), `5` × `503` (`FAILED` pre-gateway crash recovery), **`0` × `500`**, **`0` × `502`**, **`0` interrupted sockets**.
+  - `500/500` random `Idempotency-Key` replays returned identical status codes & payloads (`orders_before_replay == orders_after_replay == 1,090`, `charges_before_replay == charges_after_replay == 1,085`, `new_charges_on_replay == 0`).
+  - Final invariants: `900 CONFIRMED == 900 CHARGED` at gateway, `185 PAYMENT_DECLINED` (`150 DECLINED + 35 NOT_CHARGED`), `5 FAILED`, **`1,184 sold + 0 reserved + 16 available = 1,200 initial_sellable`**, zero safety-stock breaches or duplicate orders/charges.
 - **Allocation Optimizer (`python -m harness.benchmark_allocation`, 200 multi-SKU carts)**:
   - Greedy nearest-line split-shipment rate: **`98.5%`** (`3.215` avg shipments, `46.17 km` avg distance).
-  - Bounded Branch-and-Bound split-shipment rate: **`34.0%`** (`1.34` avg shipments, `36.61 km` avg distance) — **`375` shipments saved** across `193` carts, `p95` solve time **`0.297 ms`** (`max = 0.343 ms`).
+  - Bounded Branch-and-Bound split-shipment rate: **`34.0%`** (`1.34` avg shipments, `36.61 km` avg distance) — **`375` shipments saved** across `193` carts, `p95` solve time **`0.327 ms`** (`p50 = 0.054 ms`, `max = 0.814 ms`).
 - **Hot-SKU Sharding (`python -m harness.benchmark_hot_sku`, 1,200 requests @ concurrency 120)**:
-  - `/reservations`: `65.2 req/s` (`K=1`, `p95 = 5,335.07 ms`) → **`296.5 req/s`** (`K=16`, `p95 = 940.91 ms`) = **`4.55x` throughput gain**, **`82.4%` p95 latency reduction**.
-  - `/checkout`: `52.3 req/s` (`K=1`, `p95 = 5,418.91 ms`) → **`141.5 req/s`** (`K=16`, `p95 = 1,835.93 ms`) = **`2.71x` throughput gain**, **`66.1%` p95 latency reduction**.
+  - `/reservations`: `154.3 req/s` (`K=1`, `p50 = 475.99 ms`, `p95 = 2,439.22 ms`, `p99 = 3,471.77 ms`) → **`331.5 req/s`** (`K=16`, `p50 = 258.03 ms`, `p95 = 854.6 ms`, `p99 = 1,322.31 ms`) = **`2.15x` throughput gain**, **`65.0%` p95 latency reduction**.
+  - `/checkout`: `49.3 req/s` (`K=1`, `p50 = 1,836.3 ms`, `p95 = 6,310.85 ms`, `p99 = 8,699.89 ms`) → **`117.3 req/s`** (`K=16`, `p50 = 776.19 ms`, `p95 = 2,297.17 ms`, `p99 = 3,367.84 ms`) = **`2.38x` throughput gain**, **`63.6%` p95 latency reduction**.
 
 ---
 
